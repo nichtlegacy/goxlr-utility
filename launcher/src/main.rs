@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use goxlr_ipc::client::Client;
 use goxlr_ipc::clients::ipc::ipc_client::IPCClient;
@@ -17,15 +18,38 @@ static SOCKET_PATH: &str = "/tmp/goxlr.socket";
 static NAMED_PIPE: &str = "@goxlr.socket";
 static DAEMON_NAME: &str = "goxlr-daemon";
 
+// The autostart LaunchAgent, and the daemon's own app inside the macOS bundle.
+#[cfg(target_os = "macos")]
+static LAUNCH_AGENT_LABEL: &str = "com.github.goxlr-on-linux.goxlr-utility";
+#[cfg(target_os = "macos")]
+static AUDIO_BRIDGE_APP: &str = "GoXLR Audio Bridge.app";
+
+// How long a daemon started as its own process gets to open its socket.
+const DAEMON_START_POLL: Duration = Duration::from_millis(100);
+const DAEMON_START_POLLS: u32 = 150;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // First thing to do, is check to see if the Daemon is running..
     if !is_daemon_running() {
         launch_daemon()?;
+
+        // Only macOS gets here, elsewhere the launcher has become the daemon or exited for it.
+        wait_for_daemon().await?;
     }
 
     open_ui().await?;
     Ok(())
+}
+
+async fn wait_for_daemon() -> Result<()> {
+    for _ in 0..DAEMON_START_POLLS {
+        if get_connection().await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(DAEMON_START_POLL).await;
+    }
+    bail!("The GoXLR Daemon did not start");
 }
 
 async fn get_connection() -> Result<LocalSocketStream> {
@@ -47,7 +71,61 @@ async fn get_connection() -> Result<LocalSocketStream> {
         .map_err(anyhow::Error::msg)
 }
 
-#[cfg(unix)]
+// macOS only draws a menubar item for a process it can match to the one launchd started, and
+// exec changes the pid version it matches on. So unlike the other Unix platforms the launcher
+// can't become the daemon here, the daemon has to start as its own process.
+#[cfg(target_os = "macos")]
+fn launch_daemon() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // With autostart set up the daemon is launchd's job, which also keeps it supervised.
+    let service = format!("gui/{}/{LAUNCH_AGENT_LABEL}", nix::unistd::Uid::current());
+    let kickstart = Command::new("/bin/launchctl")
+        .args(["kickstart", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if kickstart.is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+
+    // Without it, open the daemon's app, so it runs under the identity that has the
+    // microphone permission.
+    if let Some(bridge) = locate_audio_bridge() {
+        let opened = Command::new("/usr/bin/open").arg("-g").arg(bridge).status();
+        if opened.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+    }
+
+    // A bundle without that app only has the plain binary. Its own process group keeps it
+    // running after the launcher exits.
+    let Some(path) = locate_daemon_binary() else {
+        bail!("Unable to Locate GoXLR Daemon Binary");
+    };
+    Command::new(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn locate_audio_bridge() -> Option<PathBuf> {
+    // The launcher sits in Contents/MacOS, the daemon's app in Contents/Helpers.
+    let executable = std::env::current_exe().ok()?;
+    let bridge = executable
+        .parent()?
+        .parent()?
+        .join("Helpers")
+        .join(AUDIO_BRIDGE_APP);
+    bridge.exists().then_some(bridge)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn launch_daemon() -> Result<()> {
     use nix::unistd::execve;
     use std::env;
