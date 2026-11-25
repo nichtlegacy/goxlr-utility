@@ -11,10 +11,10 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSCellImagePosition, NSControl, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSEventSubtype, NSEventType, NSFont, NSImage, NSMenu, NSMenuDelegate,
-    NSMenuItem, NSResponder, NSRunningApplication, NSSlider, NSStatusBar, NSTextField, NSView,
-    NSWorkspace,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSCellImagePosition, NSControl,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType, NSFont,
+    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSResponder, NSRunningApplication, NSSlider,
+    NSStatusBar, NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     NSAutoreleasePool, NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationName,
@@ -691,6 +691,16 @@ define_class! {
                     warn!("Failed to send Tray Signal");
                 }
         }
+
+        // A Quit AppleEvent (Dock, Activity Monitor, a script, logging out) makes AppKit exit
+        // the process from inside the run loop, so the daemon has to be stopped before agreeing.
+        // Refusing instead would also cancel a logout.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            debug!("Asked to Quit, Stopping the Daemon first..");
+            self.stop_daemon();
+            NSApplicationTerminateReply::TerminateNow
+        }
     }
 
     unsafe impl NSMenuDelegate for UtilityDelegate {
@@ -782,20 +792,7 @@ define_class! {
         #[unsafe(method(computerWillShutDownNotification:))]
         unsafe fn computer_will_shutdown(&self, notification: &NSNotification) {
             debug!("Received Shutdown Notification! {:?}", notification);
-                // This is pretty similar to Windows, we loop until we're ready to die..
-                let _ = self.ivars().global_tx.try_send(EventTriggers::Stop(false));
-
-                // Now wait (for up to 5 seconds) for the daemon to actually stop..
-                let mut count = 0;
-                while !self.ivars().shutdown_signal.load(Ordering::Relaxed) {
-                    if count >= 50 {
-                        warn!("Daemon did not stop in time, continuing shutdown");
-                        break;
-                    }
-                    debug!("Waiting..");
-                    sleep(Duration::from_millis(100));
-                    count += 1;
-                }
+            self.stop_daemon();
         }
 
         #[unsafe(method(computerWillSleepNotification:))]
@@ -862,6 +859,23 @@ impl UtilityDelegate {
         });
 
         unsafe { msg_send![super(delegate), init] }
+    }
+
+    // Blocks the main thread, like Windows does, until the daemon has shut its devices down.
+    fn stop_daemon(&self) {
+        let _ = self.ivars().global_tx.try_send(EventTriggers::Stop(false));
+
+        // Now wait (for up to 5 seconds) for the daemon to actually stop..
+        let mut count = 0;
+        while !self.ivars().shutdown_signal.load(Ordering::Relaxed) {
+            if count >= 50 {
+                warn!("Daemon did not stop in time, continuing shutdown");
+                break;
+            }
+            debug!("Waiting..");
+            sleep(Duration::from_millis(100));
+            count += 1;
+        }
     }
 
     fn menu_app(&self, index: usize) -> Option<String> {
