@@ -169,8 +169,9 @@ impl BufferedRecorder {
                 }
             }
 
-            // Has a minute passed?
-            if now.elapsed() > CHECK_PERIOD {
+            // A silent CoreAudio input is normal between pad recordings. Reopening
+            // it interrupts capture. Stream errors still clear the input above.
+            if !cfg!(target_os = "macos") && now.elapsed() > CHECK_PERIOD {
                 // Update the timer for next poll regardless..
                 now = Instant::now();
 

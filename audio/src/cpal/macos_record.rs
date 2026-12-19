@@ -10,7 +10,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use super::cpal_config::CpalConfiguration;
 use crate::audio::{AudioInput, AudioSpecification, OpenInputStream};
 
-// The recorder may reopen on silence or device changes. Keep process totals
+// The recorder may reopen after stream errors or device changes. Keep process totals
 // across opens, but never compare timestamps from two different streams.
 #[derive(Default)]
 struct Meter {

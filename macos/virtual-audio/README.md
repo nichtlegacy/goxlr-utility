@@ -80,7 +80,8 @@ no pad is recording. The recorder uses the device default instead of requesting
 The callback copies complete blocks into a two-second lock-free ring. Only the
 worker waits for data, checking again after 5 ms when empty. The pad pre-roll
 is separate. Recorder counters cover all input streams since daemon launch,
-including streams reopened after silence or a device change.
+including streams reopened after a stream error or device change. On macOS,
+silence leaves the input open even when the pads are idle for 15 minutes.
 
 - **Timestamp gaps** count forward jumps exceeding 1.5 times the previous
   block duration within one stream. These indicate possible skipped cycles.
