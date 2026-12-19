@@ -314,10 +314,12 @@ impl StereoReader {
             self.started = false;
         }
         let available = self.queue.slots();
-        // Keep a full 512-frame block in reserve at 48 kHz. A 16 kHz headset
-        // already buffers 32 ms in one block; do not double that delay.
+        // At 16 kHz one source block spans three output callbacks. Keep
+        // another half block in reserve for clock drift between devices.
         let minimum = if self.step == 1.0 {
             2 * frames.max(512)
+        } else if self.step == 16_000.0 / SAMPLE_RATE {
+            768
         } else {
             512
         };
@@ -1234,10 +1236,13 @@ mod tests {
         // A 16 kHz headset read at 48 kHz: three output frames per input frame.
         let (mut producer, consumer) = RingBuffer::new(2048);
         let mut reader = StereoReader::with_step(consumer, 16_000.0 / 48_000.0);
-        for frame in 0..512 {
+        for frame in 0..767 {
             producer.push([frame as f32; 2]).unwrap();
         }
-        let mut output = [0.0; 96];
+        let mut output = [1.0; 96];
+        reader.fill(&mut output, 2);
+        assert_eq!(output, [0.0; 96]);
+        producer.push([767.0; 2]).unwrap();
         reader.fill(&mut output, 2);
         for (index, frame) in output.chunks_exact(2).enumerate() {
             assert!(

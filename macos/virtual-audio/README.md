@@ -23,7 +23,8 @@ For the standard 512-frame GoXLR callback at 48 kHz, the bridge waits for
 1,024 frames before the first render. This leaves one block in reserve and
 adds about 10.7 ms compared with the old single-block target. Larger 48 kHz
 render blocks use a two-block target within the 4,096-frame ring. A resampled
-16 kHz headset keeps its 512-source-frame minimum (32 ms).
+16 kHz microphone such as Astro A50 Voice targets at least 768 source frames
+(48 ms). Other resampled inputs retain their 512-source-frame minimum.
 
 The first underrun adds 512 source frames to that route's target, up to 1,024
 extra. Each 120 seconds of stable rendered audio removes one step. The target
