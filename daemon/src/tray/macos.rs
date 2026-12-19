@@ -1040,15 +1040,36 @@ impl UtilityDelegate {
     }
 
     fn update_health(&self, menu: &NSMenu) {
-        let (lines, details) = {
+        let (mut lines, mut details) = {
             let health = self.ivars().link.app_audio.health.lock().unwrap();
             (health.lines(), health.details())
         };
+        let recorder = goxlr_audio::recorder_health();
+        let state = if recorder.active { "Open" } else { "Inactive" };
+        lines.push(format!(
+            "Sampler Recorder   ·   {state}   ·   Gaps: {}   ·   Dropped frames: {}",
+            recorder.gaps, recorder.dropped
+        ));
+        details.push(vec![
+            format!(
+                "Last block: {} frames   ·   Callbacks: {}",
+                recorder.frames, recorder.callbacks
+            ),
+            format!(
+                "Max callback delay: {:.2} ms",
+                recorder.max_delay_us as f64 / 1000.0
+            ),
+            format!(
+                "Since launch   ·   Timestamp gaps: {}   ·   Stream errors: {}",
+                recorder.gaps, recorder.errors
+            ),
+        ]);
         self.update_rows(menu, &lines);
-        // Status and column labels precede the route rows. Keep an open submenu
-        // attached while the timer updates its measurements.
+        // An inactive bridge has only one header. Keep the recorder accessible
+        // and preserve open submenus across timer updates.
+        let first = lines.len() - details.len();
         for (index, rows) in details.iter().enumerate() {
-            if let Some(item) = menu.itemAtIndex(index as isize + 2) {
+            if let Some(item) = menu.itemAtIndex((first + index) as isize) {
                 let submenu = item.submenu().unwrap_or_else(|| {
                     let submenu = NSMenu::new(self.mtm());
                     item.setSubmenu(Some(&submenu));

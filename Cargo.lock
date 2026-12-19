@@ -1977,6 +1977,7 @@ dependencies = [
  "libpulse-simple-binding",
  "log",
  "rb",
+ "rtrb",
  "rubato",
  "symphonia",
 ]

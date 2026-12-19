@@ -60,3 +60,6 @@ impl AtomicF64 {
         f64::from_bits(as_u64)
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use cpal::cpal_record::{RecorderHealth, recorder_health};

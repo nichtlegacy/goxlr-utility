@@ -40,5 +40,6 @@ rubato = "0.16.1"
 
 # On macOS, device names are read from the HAL directly to avoid cpal probing every device.
 [target.'cfg(target_os = "macos")'.dependencies]
+rtrb = "0.4.0"
 coreaudio-sys = "0.2.15"
 core-foundation = "0.10.0"

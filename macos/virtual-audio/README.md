@@ -70,6 +70,27 @@ on channels 5–6. The legacy `Sample` and `Sampler` aggregate
 devices still work. If a named device is unavailable when opening a stream,
 the sampler will not switch to the default microphone or speakers.
 
+### Sampler Recorder in Audio Health
+
+**Sampler Capture** measures the bridge feeding the virtual device. **Sampler
+Recorder** measures the separate input stream reading that device, even when
+no pad is recording. The recorder uses the device default instead of requesting
+960 frames (20 ms at 48 kHz). Check **Last block** for the actual callback size.
+
+The callback copies complete blocks into a two-second lock-free ring. Only the
+worker waits for data, checking again after 5 ms when empty. The pad pre-roll
+is separate. Recorder counters cover all input streams since daemon launch,
+including streams reopened after silence or a device change.
+
+- **Timestamp gaps** count forward jumps exceeding 1.5 times the previous
+  block duration within one stream. These indicate possible skipped cycles.
+- **Dropped frames** count whole blocks rejected by the recorder ring, in
+  frames. A gap upstream can occur with zero drops here.
+- **Max callback delay** is the largest excess of the interval between callback
+  arrivals over the previous block duration. It does not measure processing time.
+- **Stream errors** count CPAL error callbacks. The worker reports stream
+  failure outside the audio callback and retries opening the device.
+
 ## Build
 
 Clone the `macos-ui-stability` branch of
