@@ -117,7 +117,7 @@ impl AudioHandler {
 
         // Immediately initialise the recorder, and let it try to handle stuff.
         let recorder = BufferedRecorder::new(
-            handler.get_input_device_string_patterns(),
+            Self::get_input_device_string_patterns(),
             recorder_buffer as usize,
         )?;
         let arc_recorder = Arc::new(recorder);
@@ -139,7 +139,7 @@ impl AudioHandler {
         }
 
         let recorder = BufferedRecorder::new(
-            self.get_input_device_string_patterns(),
+            Self::get_input_device_string_patterns(),
             recorder_buffer as usize,
         )?;
         let arc_recorder = Arc::new(recorder);
@@ -153,7 +153,7 @@ impl AudioHandler {
         Ok(())
     }
 
-    fn get_output_device_patterns(&self) -> Vec<Regex> {
+    fn get_output_device_patterns() -> Vec<Regex> {
         let override_output = OVERRIDE_SAMPLER_OUTPUT.lock().unwrap().deref().clone();
         if let Some(device) = override_output {
             return vec![Regex::new(&device).expect("Invalid Regex in Audio Handler")];
@@ -165,33 +165,22 @@ impl AudioHandler {
             Regex::new("GoXLR_0_8_9").expect("Invalid Regex in Audio Handler"),
             Regex::new("GoXLR.*HiFi__Line3__sink").expect("Invalid Regex in Audio Handler"),
             // MacOS
-            Regex::new("CoreAudio\\*Sample(?:(?!Mini).)*$").expect("Invalid Regex"),
+            Regex::new("^CoreAudio\\*(?:GoXLR Sample|Sample(?:(?!Mini).)*)$")
+                .expect("Invalid Regex"),
             // Windows
             Regex::new("^WASAPI\\*Sample(?:(?!Mini).)*$").expect("Invalid Regex in Audio Handler"),
         ];
         patterns
     }
 
-    fn get_input_device_patterns(&self) -> Vec<Regex> {
-        let override_input = OVERRIDE_SAMPLER_INPUT.lock().unwrap().deref().clone();
-        if let Some(device) = override_input {
-            return vec![Regex::new(&device).expect("Invalid Regex in Audio Handler")];
-        }
-
-        let patterns = vec![
-            // Linux
-            Regex::new("goxlr_sample.*source").expect("Invalid Regex in Audio Handler"),
-            Regex::new("GoXLR_0_4_5.*source").expect("Invalid Regex in Audio Handler"),
-            Regex::new("GoXLR.*HiFi__Line5__source").expect("Invalid Regex in Audio Handler"),
-            // MacOS
-            Regex::new("CoreAudio\\*Sampler(?:(?!Mini).)*$").expect("Invalid Regex"),
-            // Windows
-            Regex::new("^WASAPI\\*Sample(?:(?!Mini).)*$").expect("Invalid Regex in Audio Handler"),
-        ];
-        patterns
+    fn get_input_device_patterns() -> Vec<Regex> {
+        Self::get_input_device_string_patterns()
+            .iter()
+            .map(|pattern| Regex::new(pattern).expect("Invalid Regex in Audio Handler"))
+            .collect()
     }
 
-    fn get_input_device_string_patterns(&self) -> Vec<String> {
+    fn get_input_device_string_patterns() -> Vec<String> {
         let override_input = OVERRIDE_SAMPLER_INPUT.lock().unwrap().deref().clone();
         if let Some(device) = override_input {
             return vec![device];
@@ -203,7 +192,7 @@ impl AudioHandler {
             String::from("GoXLR_0_4_5.*source"),
             String::from("GoXLR.*HiFi__Line5__source"),
             // MacOS
-            String::from("CoreAudio\\*Sampler(?:(?!Mini).)*$"),
+            String::from("^CoreAudio\\*(?:GoXLR Sampler Capture|Sampler(?:(?!Mini).)*)$"),
             // Windows
             String::from("^WASAPI\\*Sample(?:(?!Mini).)*$"),
         ];
@@ -226,8 +215,8 @@ impl AudioHandler {
         };
 
         let pattern_matchers = match is_output {
-            true => self.get_output_device_patterns(),
-            false => self.get_input_device_patterns(),
+            true => Self::get_output_device_patterns(),
+            false => Self::get_input_device_patterns(),
         };
 
         let device = device_list
@@ -656,4 +645,33 @@ pub struct CalculationResult {
     pub bank: SampleBank,
     pub button: SampleButtons,
     pub gain: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_matches_virtual_and_legacy_coreaudio_devices() {
+        let outputs = AudioHandler::get_output_device_patterns();
+        let inputs = AudioHandler::get_input_device_patterns();
+        let matches = |patterns: &[Regex], name: &str| {
+            patterns
+                .iter()
+                .any(|pattern| pattern.is_match(name).unwrap())
+        };
+        assert!(matches(&outputs, "CoreAudio*GoXLR Sample"));
+        assert!(matches(&inputs, "CoreAudio*GoXLR Sampler Capture"));
+        assert!(matches(&outputs, "CoreAudio*Sample"));
+        assert!(matches(&inputs, "CoreAudio*Sampler"));
+        for name in [
+            "CoreAudio*GoXLR Sample Capture",
+            "CoreAudio*GoXLR Sample Bridge",
+            "CoreAudio*GoXLR Sampler Capture Bridge",
+            "CoreAudio*Sample (GoXLR Mini)",
+        ] {
+            assert!(!matches(&inputs, name));
+            assert!(!matches(&outputs, name));
+        }
+    }
 }

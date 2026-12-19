@@ -63,48 +63,26 @@ impl CpalConfiguration {
     // We'll CFG NOT WINDOWS here, this file isn't included on Linux, so this implies MacOS
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn get_device(device: Option<String>, input: bool) -> Result<Device> {
-        let mut cpal_device = None;
-
-        // Basically, if *ANYTHING* goes wrong here, we'll fall through to default.
-        if let Some(device_name) = device
-            && let Some(position) = device_name.find('*')
-        {
-            let str_host = &device_name[0..position];
-            let str_device = &device_name[position + 1..device_name.len()];
-
-            // Ok, now for cpal, find the correct host..
-            let cpal_host_list = cpal::available_hosts();
-            let host_id = cpal_host_list.iter().find(|x| x.name() == str_host);
-
-            if let Some(host_id) = host_id
-                && let Ok(host) = cpal::host_from_id(*host_id)
+        // A hidden or disconnected sampler must never fall back to the default mic or speakers.
+        if let Some(device_name) = device {
+            if let Some((host_name, name)) = device_name.split_once('*')
+                && let Some(id) = cpal::available_hosts()
+                    .into_iter()
+                    .find(|id| id.name() == host_name)
+                && let Ok(host) = cpal::host_from_id(id)
                 && let Ok(mut devices) = host.devices()
-                && let Some(device) = devices.find(|x| {
-                    let is_input = CpalConfiguration::device_is_input(x);
-                    let is_output = CpalConfiguration::device_is_output(x);
-
-                    // Only do checks if this device isn't an input AND output
-                    if !is_input || !is_output {
-                        if is_input && !input {
-                            return false;
+                && let Some(device) = devices.find(|device| {
+                    device.name().is_ok_and(|candidate| candidate == name)
+                        && if input {
+                            Self::device_is_input(device)
+                        } else {
+                            Self::device_is_output(device)
                         }
-                        if is_output && input {
-                            return false;
-                        }
-                    }
-
-                    if x.name().unwrap_or_else(|_| "UNKNOWN".to_string()) == str_device {
-                        return true;
-                    }
-                    false
                 })
             {
-                cpal_device = Some(device)
+                return Ok(device);
             }
-        }
-
-        if let Some(device) = cpal_device {
-            Ok(device)
+            bail!("Audio device unavailable: {device_name}");
         } else {
             let host = cpal::default_host();
             let default_device = if input {
@@ -175,5 +153,14 @@ impl CpalConfiguration {
             .supported_output_configs()
             .map(|mut iter| iter.next().is_some())
             .unwrap_or(false)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn missing_sampler_does_not_open_the_default_device() {
+    for input in [true, false] {
+        let missing = "CoreAudio*GoXLR missing sampler test".to_string();
+        assert!(CpalConfiguration::get_device(Some(missing), input).is_err());
     }
 }

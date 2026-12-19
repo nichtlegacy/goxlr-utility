@@ -11,6 +11,15 @@ from a separate `GoXLR Audio Bridge.app` inside the Utility app so macOS treats
 its microphone permission separately and opening `GoXLR Utility.app` still
 opens the UI. The helper bundle includes `NSMicrophoneUsageDescription`.
 
+## Sampler pads
+
+In Utility settings, enable **Sample** for playback and **Sampler Capture**
+for recording. CoreAudio lists them as `GoXLR Sample` and `GoXLR Sampler Capture`.
+**Sample Capture** uses channels 17–18. The recorder needs the sampler mix
+on channels 5–6. The legacy `Sample` and `Sampler` aggregate
+devices still work. If a named device is unavailable when opening a stream,
+the sampler will not switch to the default microphone or speakers.
+
 ## Build
 
 Clone the `macos-ui-stability` branch of
@@ -39,6 +48,11 @@ measurements after installation with the same routes and signal.
 
 The [2026-11-22 incident note](incidents/2026-11-22-dry-mic.md) records the Dry Mic
 failure, the update race, and the checks for silent macOS alerts.
+
+For timing investigations, check the CoreAudio log from **before** running
+`collect-diagnostics.sh`. Its stack sampling can delay audio callbacks and
+produce a burst of `ClientTimeoutStart` and `Overload` events. Compare timestamps
+with the sampling window before attributing these events to normal playback.
 
 ## Local installation
 
