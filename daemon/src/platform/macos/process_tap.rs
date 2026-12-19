@@ -3,15 +3,15 @@ use std::ffi::{CString, c_char, c_void};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 
-use super::app_audio::{AudioApp, PLAYBACK_NAMES, playback_route_enabled};
+use super::app_audio::{AudioApp, AudioProcess, PLAYBACK_NAMES, playback_route_enabled};
 use crate::settings::MacosAppRule;
 
 unsafe extern "C" {
     fn goxlr_process_tap_create(
-        pids: *const i32,
-        count: usize,
+        pid: i32,
+        object: u32,
         output_uid: *const c_char,
         gain: f32,
         error: *mut i32,
@@ -22,10 +22,13 @@ unsafe extern "C" {
     fn goxlr_process_tap_destroy(tap: *mut c_void);
 }
 
+// Cover a transient omission across the bridge's two-second process scans.
+const PROCESS_GRACE: Duration = Duration::from_secs(3);
+
 struct Tap {
     pointer: NonNull<c_void>,
-    bundle_id: String,
-    route: usize,
+    target: Target,
+    missing_since: Option<Instant>,
 }
 
 impl Tap {
@@ -48,9 +51,14 @@ impl Drop for Tap {
     }
 }
 
-struct Failed {
+struct Target {
     bundle_id: String,
+    object: u32,
     route: usize,
+}
+
+struct Failed {
+    target: Target,
     retry_at: Instant,
 }
 
@@ -65,13 +73,52 @@ pub(super) struct TapPids {
     pub failed: HashSet<i32>,
 }
 
+fn tap_gain(rule: &MacosAppRule) -> f32 {
+    if rule.muted {
+        0.0
+    } else {
+        f32::from(rule.volume.min(200)) / 100.0
+    }
+}
+
+impl Target {
+    fn keep_tap(
+        &self,
+        rule: Option<&MacosAppRule>,
+        routes: u32,
+        current: Option<(&str, &AudioProcess)>,
+        missing_since: &mut Option<Instant>,
+        now: Instant,
+    ) -> Result<f32, &'static str> {
+        let rule = rule.ok_or("rule removed")?;
+        if rule.route != Some(self.route) {
+            return Err("target changed");
+        }
+        if !playback_route_enabled(routes, self.route) {
+            return Err("target disabled");
+        }
+        if let Some((owner, process)) = current {
+            if owner != self.bundle_id || process.object != self.object {
+                return Err("process replaced");
+            }
+            if process.device_route == Some(self.route) {
+                return Err("already on target");
+            }
+            *missing_since = None;
+        } else if now.duration_since(*missing_since.get_or_insert(now)) >= PROCESS_GRACE {
+            return Err("process absent past grace period");
+        }
+        Ok(tap_gain(rule))
+    }
+}
+
 impl TapManager {
     pub fn take_levels(&self) -> HashMap<String, f32> {
         let mut levels = HashMap::<String, f32>::new();
         for tap in self.active.values() {
             let peak = tap.take_peak(true).min(1.0);
             if peak > 0.0 {
-                let entry = levels.entry(tap.bundle_id.clone()).or_default();
+                let entry = levels.entry(tap.target.bundle_id.clone()).or_default();
                 *entry = entry.max(peak);
             }
         }
@@ -85,6 +132,12 @@ impl TapManager {
     }
 
     pub fn clear(&mut self) {
+        if !self.active.is_empty() {
+            debug!(
+                "Clearing {} app audio taps on bridge reset",
+                self.active.len()
+            );
+        }
         self.active.clear();
         self.failed.clear();
     }
@@ -98,91 +151,110 @@ impl TapManager {
         routes: u32,
         bridge_running: bool,
     ) -> TapPids {
-        if !bridge_running {
-            self.clear();
-            let failed = apps
-                .iter()
-                .filter(|app| {
-                    rules.get(&app.bundle_id).is_some_and(|rule| {
-                        rule.route.is_some_and(|route| {
-                            route < PLAYBACK_NAMES.len() && app.device_route != Some(route)
-                        })
-                    })
-                })
-                .flat_map(|app| app.pids.iter().copied())
-                .collect();
-            return TapPids {
-                active: HashSet::new(),
-                failed,
-            };
-        }
-        // A separate tap per audio process keeps existing streams running when an app
-        // starts or stops an unrelated helper process.
-        let desired: HashMap<_, _> = apps
+        let now = Instant::now();
+        // Browser helpers can use different outputs. Only the UI uses the
+        // app-wide route. A process already on its target needs no tap.
+        let processes: HashMap<_, _> = apps
             .iter()
-            .filter_map(|app| {
-                let rule = rules.get(&app.bundle_id)?;
-                let route = rule.route?;
-                (route < PLAYBACK_NAMES.len()
-                    && playback_route_enabled(routes, route)
-                    && app.device_route != Some(route))
-                .then_some((app, rule, route))
-            })
-            .flat_map(|(app, rule, route)| {
-                app.pids
+            .flat_map(|app| {
+                app.processes
                     .iter()
-                    .copied()
-                    .map(move |pid| (pid, (app, rule, route)))
+                    .map(move |(&pid, process)| (pid, (app, process)))
             })
             .collect();
-        self.active.retain(|pid, tap| {
-            desired.get(pid).is_some_and(|(app, _, route)| {
-                tap.route == *route && tap.bundle_id == app.bundle_id && tap.alive()
-            })
-        });
-        self.failed.retain(|pid, failure| {
-            desired.get(pid).is_some_and(|(app, _, route)| {
-                failure.route == *route && failure.bundle_id == app.bundle_id
-            })
-        });
 
-        let mut active = HashSet::new();
-        let mut failed = HashSet::new();
-        for (pid, (app, rule, route)) in desired {
-            let gain = if rule.muted {
-                0.0
-            } else {
-                f32::from(rule.volume.min(200)) / 100.0
+        if !bridge_running {
+            self.clear();
+        }
+        self.active.retain(|pid, tap| {
+            let rule = rules.get(&tap.target.bundle_id);
+            let current = processes
+                .get(pid)
+                .map(|(app, process)| (app.bundle_id.as_str(), *process));
+            let was_missing = tap.missing_since;
+            let decision = tap
+                .target
+                .keep_tap(rule, routes, current, &mut tap.missing_since, now);
+            let reason = match decision {
+                Err(reason) => reason,
+                Ok(_) if !tap.alive() => "aggregate unavailable",
+                Ok(gain) => {
+                    tap.set_gain(gain);
+                    match (was_missing, tap.missing_since) {
+                        (None, Some(_)) => debug!(
+                            "App audio tap held for {} ({pid}), object {} missing",
+                            tap.target.bundle_id, tap.target.object
+                        ),
+                        (Some(since), None) => debug!(
+                            "App audio tap resumed for {} ({pid}), object {} after {} ms",
+                            tap.target.bundle_id,
+                            tap.target.object,
+                            now.duration_since(since).as_millis()
+                        ),
+                        _ => {}
+                    }
+                    return true;
+                }
             };
-            if let Some(tap) = self.active.get(&pid) {
-                tap.set_gain(gain);
-                active.insert(pid);
+            debug!(
+                "App audio tap removed for {} ({pid}), object {} on {}: {reason}",
+                tap.target.bundle_id, tap.target.object, PLAYBACK_NAMES[tap.target.route]
+            );
+            false
+        });
+        let mut active: HashSet<_> = self.active.keys().copied().collect();
+        let mut failed = HashSet::new();
+        for (pid, (app, process)) in processes {
+            if active.contains(&pid) {
                 continue;
             }
-            if self
-                .failed
-                .get(&pid)
-                .is_some_and(|failure| Instant::now() < failure.retry_at)
-            {
+            let Some(rule) = rules.get(&app.bundle_id) else {
+                continue;
+            };
+            let Some(route) = rule.route.filter(|&route| {
+                route < PLAYBACK_NAMES.len() && process.device_route != Some(route)
+            }) else {
+                continue;
+            };
+            if !bridge_running {
+                failed.insert(pid);
+                continue;
+            }
+            if !playback_route_enabled(routes, route) {
+                continue;
+            }
+            let gain = tap_gain(rule);
+            if self.failed.get(&pid).is_some_and(|failure| {
+                failure.target.bundle_id == app.bundle_id
+                    && failure.target.route == route
+                    && failure.target.object == process.object
+                    && now < failure.retry_at
+            }) {
                 failed.insert(pid);
                 continue;
             }
             let uid = CString::new(format!("GoXLRVirtual::{}", PLAYBACK_NAMES[route])).unwrap();
             let mut error = 0;
-            let pointer =
-                unsafe { goxlr_process_tap_create(&pid, 1, uid.as_ptr(), gain, &mut error) };
+            let pointer = unsafe {
+                goxlr_process_tap_create(pid, process.object, uid.as_ptr(), gain, &mut error)
+            };
+            let target = Target {
+                object: process.object,
+                bundle_id: app.bundle_id.clone(),
+                route,
+            };
             if let Some(pointer) = NonNull::new(pointer) {
                 info!(
-                    "App audio tap active for {} ({pid}) on {}",
-                    app.name, PLAYBACK_NAMES[route]
+                    "App audio tap active for {} ({pid}) on {}, object {}, source {:?}",
+                    app.name, PLAYBACK_NAMES[route], process.object, process.device_route
                 );
                 self.failed.remove(&pid);
                 self.active.insert(
                     pid,
                     Tap {
                         pointer,
-                        bundle_id: app.bundle_id.clone(),
-                        route,
+                        target,
+                        missing_since: None,
                     },
                 );
                 active.insert(pid);
@@ -196,14 +268,14 @@ impl TapManager {
                 self.failed.insert(
                     pid,
                     Failed {
-                        bundle_id: app.bundle_id.clone(),
-                        route,
+                        target,
                         retry_at: Instant::now() + Duration::from_secs(30),
                     },
                 );
                 failed.insert(pid);
             }
         }
+        self.failed.retain(|pid, _| failed.contains(pid));
         TapPids { active, failed }
     }
 }
@@ -212,15 +284,99 @@ impl TapManager {
 mod tests {
     use super::*;
 
+    fn chrome() -> (Target, MacosAppRule) {
+        (
+            Target {
+                bundle_id: "com.google.Chrome".into(),
+                object: 1,
+                route: 3,
+            },
+            MacosAppRule {
+                route: Some(3),
+                volume: 50,
+                muted: false,
+            },
+        )
+    }
+
+    #[test]
+    fn temporary_omission_keeps_gain_and_resets_grace_on_return() {
+        let (target, mut rule) = chrome();
+        let process = AudioProcess {
+            object: 1,
+            device_route: Some(2),
+        };
+        let mut missing = None;
+        let start = Instant::now();
+        let later = start + Duration::from_secs(2);
+        let mut check = |rule: &MacosAppRule, process, now| {
+            target.keep_tap(Some(rule), u32::MAX, process, &mut missing, now)
+        };
+        assert_eq!(check(&rule, None, start), Ok(0.5));
+        rule.muted = true;
+        assert_eq!(check(&rule, None, later), Ok(0.0));
+        rule.muted = false;
+        rule.volume = 75;
+        assert_eq!(
+            check(&rule, Some((&target.bundle_id, &process)), later),
+            Ok(0.75)
+        );
+        let next = later + Duration::from_secs(2);
+        assert_eq!(check(&rule, None, next), Ok(0.75));
+        assert!(check(&rule, None, next + PROCESS_GRACE).is_err());
+    }
+
+    #[test]
+    fn grace_never_overrides_an_explicit_change_or_process_replacement() {
+        let (target, rule) = chrome();
+        let now = Instant::now();
+        let mut missing = Some(now);
+        let mut check =
+            |rule, routes, process| target.keep_tap(rule, routes, process, &mut missing, now);
+        let replacement = AudioProcess {
+            object: 2,
+            device_route: Some(2),
+        };
+        let native = AudioProcess {
+            object: 1,
+            device_route: Some(3),
+        };
+        assert!(check(None, u32::MAX, None).is_err());
+        assert!(check(Some(&rule), 0, None).is_err());
+        for process in [&replacement, &native] {
+            assert!(check(Some(&rule), u32::MAX, Some((&target.bundle_id, process))).is_err());
+        }
+        let other = MacosAppRule {
+            route: Some(2),
+            ..rule
+        };
+        assert!(check(Some(&other), u32::MAX, None).is_err());
+    }
+
     #[test]
     fn bridge_outage_preserves_app_output() {
         let app = AudioApp {
             bundle_id: "com.google.Chrome".into(),
             name: "Chrome".into(),
-            pids: vec![42],
+            processes: HashMap::from([
+                (
+                    42,
+                    AudioProcess {
+                        object: 1,
+                        device_route: Some(2),
+                    },
+                ),
+                (
+                    43,
+                    AudioProcess {
+                        object: 2,
+                        device_route: Some(3),
+                    },
+                ),
+            ]),
             playing: true,
             recent: true,
-            device_route: Some(2),
+            device_route: Some(3),
         };
         let rules = HashMap::from([(
             app.bundle_id.clone(),

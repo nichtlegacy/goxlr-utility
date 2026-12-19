@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
-#include <vector>
 
 struct GoXLRProcessTap {
     AudioObjectID tap = kAudioObjectUnknown;
@@ -91,43 +90,24 @@ static bool floatStereo(AudioObjectID object, AudioObjectPropertySelector select
            format.mBytesPerFrame == 2 * sizeof(float);
 }
 
-extern "C" GoXLRProcessTap *goxlr_process_tap_create(const int32_t *pids, size_t count,
+extern "C" GoXLRProcessTap *goxlr_process_tap_create(int32_t pid, AudioObjectID object,
                                                        const char *outputUID, float gain,
                                                        OSStatus *error) {
     @autoreleasepool {
         *error = kAudioHardwareBadObjectError;
-        if (!pids || !count || !outputUID) return nullptr;
-        AudioObjectPropertyAddress listAddress{kAudioHardwarePropertyProcessObjectList,
-                                                kAudioObjectPropertyScopeGlobal,
-                                                kAudioObjectPropertyElementMain};
-        UInt32 size = 0;
-        *error = AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &listAddress, 0,
-                                                 nullptr, &size);
-        if (*error != noErr) return nullptr;
-        NSMutableArray<NSNumber *> *processes = [NSMutableArray array];
-        auto ids = std::vector<AudioObjectID>(size / sizeof(AudioObjectID));
-        *error = AudioObjectGetPropertyData(kAudioObjectSystemObject, &listAddress, 0,
-                                            nullptr, &size, ids.data());
-        if (*error != noErr) return nullptr;
-        ids.resize(size / sizeof(AudioObjectID));
-        AudioObjectPropertyAddress pidAddress{kAudioProcessPropertyPID,
-                                               kAudioObjectPropertyScopeGlobal,
-                                               kAudioObjectPropertyElementMain};
-        for (AudioObjectID id : ids) {
-            pid_t pid = 0;
-            UInt32 pidSize = sizeof(pid);
-            if (AudioObjectGetPropertyData(id, &pidAddress, 0, nullptr, &pidSize, &pid) == noErr &&
-                std::find(pids, pids + count, pid) != pids + count)
-                [processes addObject:@(id)];
-        }
-        if (!processes.count) {
-            *error = kAudioHardwareBadObjectError;
+        // A PID can acquire a different CoreAudio object between listing and creation.
+        AudioObjectPropertyAddress address{kAudioProcessPropertyPID,
+                                           kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+        pid_t current = 0;
+        UInt32 size = sizeof(current);
+        if (!outputUID || AudioObjectGetPropertyData(object, &address, 0, nullptr, &size,
+                                                   &current) != noErr || current != pid)
             return nullptr;
-        }
 
         auto *tap = new GoXLRProcessTap;
         tap->gain.store(gain, std::memory_order_relaxed);
-        CATapDescription *description = [[CATapDescription alloc] initStereoMixdownOfProcesses:processes];
+        CATapDescription *description = [[CATapDescription alloc] initStereoMixdownOfProcesses:@[@(object)]];
         description.UUID = [NSUUID UUID];
         description.muteBehavior = CATapMutedWhenTapped;
         description.privateTap = YES;

@@ -45,10 +45,16 @@ const LEVELS_WANTED_FOR: Duration = Duration::from_secs(2);
 const LEVEL_HALF_LIFE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioProcess {
+    pub object: AudioObjectID,
+    pub device_route: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioApp {
     pub bundle_id: String,
     pub name: String,
-    pub pids: Vec<i32>,
+    pub processes: HashMap<i32, AudioProcess>,
     pub playing: bool,
     /// Playing now or within the last RECENT_PLAYBACK, see `mark_recent`.
     pub recent: bool,
@@ -381,7 +387,7 @@ pub fn levels_by_app(apps: &[AudioApp], levels: &str) -> HashMap<String, f32> {
         let (Ok(pid), Ok(peak)) = (pid.trim().parse::<i32>(), peak.trim().parse::<u32>()) else {
             continue;
         };
-        let Some(app) = apps.iter().find(|app| app.pids.contains(&pid)) else {
+        let Some(app) = apps.iter().find(|app| app.processes.contains_key(&pid)) else {
             continue;
         };
         let level = peak.min(1000) as f32 / 1000.0;
@@ -433,8 +439,8 @@ pub(crate) fn rules_string_with_taps(
             u32::from(rule.volume.min(200)) * 10
         };
         entries.extend(
-            app.pids
-                .iter()
+            app.processes
+                .keys()
                 .filter(|pid| !tapped.contains(pid))
                 .map(|pid| {
                     let route = if failed.contains(pid) { "-" } else { &route };
@@ -723,8 +729,12 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
                 })
             });
 
+            let process = AudioProcess {
+                object,
+                device_route,
+            };
             if let Some(app) = apps.iter_mut().find(|app| app.bundle_id == bundle_id) {
-                app.pids.push(pid);
+                app.processes.insert(pid, process);
                 // Prefer the output of a process that's actually playing.
                 if device_route.is_some() && (playing || app.device_route.is_none()) {
                     app.device_route = device_route;
@@ -734,7 +744,7 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
                 apps.push(AudioApp {
                     bundle_id,
                     name,
-                    pids: vec![pid],
+                    processes: HashMap::from([(pid, process)]),
                     playing,
                     recent: playing,
                     device_route,
@@ -742,10 +752,6 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
             }
         }
     });
-    for app in &mut apps {
-        app.pids.sort_unstable();
-        app.pids.dedup();
-    }
     apps.sort_by_cached_key(|app| app.name.to_lowercase());
     Ok(apps)
 }
@@ -829,7 +835,18 @@ mod tests {
         AudioApp {
             bundle_id: bundle_id.into(),
             name: bundle_id.into(),
-            pids,
+            processes: pids
+                .into_iter()
+                .map(|pid| {
+                    (
+                        pid,
+                        super::AudioProcess {
+                            object: pid as u32,
+                            device_route: Some(0),
+                        },
+                    )
+                })
+                .collect(),
             playing: true,
             recent: false,
             device_route: Some(0),

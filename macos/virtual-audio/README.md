@@ -152,8 +152,17 @@ Re-running it with the same signed driver starts the agent if needed.
 
 Moving an app from another output to a GoXLR playback device uses a CoreAudio
 process tap. Grant **System Audio Recording** access to GoXLR Audio Bridge when
-macOS asks. An app already on its selected GoXLR device uses the driver's volume
-rule without a tap. If tap creation fails, the app stays on its original output.
+macOS asks. Each helper process is routed independently. A process already on
+its selected GoXLR device uses the driver's volume rule without a tap. If tap
+creation fails, the process stays on its original output.
+
+When a process briefly disappears from CoreAudio's list, the bridge keeps a
+healthy tap until the first scan that still finds it missing after three seconds.
+Volume and mute changes still apply. A changed rule, disabled route, replaced
+process object or dead aggregate bypasses the grace period. In the daemon debug
+log, look for `App audio tap held`, `resumed` and `removed` to distinguish a
+temporary omission from a teardown. Compare the PID and CoreAudio object ID
+with the next activation for the same app.
 
 The existing release `.pkg` still lacks the HAL driver and nested helper app.
 Use this local build path until that installer is updated. Existing legacy

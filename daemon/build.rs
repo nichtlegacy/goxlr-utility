@@ -13,6 +13,8 @@ include!("src/cli.rs");
 fn main() -> Result<(), Error> {
     #[cfg(target_os = "macos")]
     {
+        println!("cargo:rerun-if-changed=src/platform/macos/process_tap.mm");
+        println!("cargo:rerun-if-changed=src/cli.rs");
         cc::Build::new()
             .cpp(true)
             .file("src/platform/macos/process_tap.mm")
