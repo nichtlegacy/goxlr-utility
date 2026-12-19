@@ -1040,11 +1040,30 @@ impl UtilityDelegate {
     }
 
     fn update_health(&self, menu: &NSMenu) {
-        let lines = self.ivars().link.app_audio.health.lock().unwrap().lines();
+        let (lines, details) = {
+            let health = self.ivars().link.app_audio.health.lock().unwrap();
+            (health.lines(), health.details())
+        };
+        self.update_rows(menu, &lines);
+        // Status and column labels precede the route rows. Keep an open submenu
+        // attached while the timer updates its measurements.
+        for (index, rows) in details.iter().enumerate() {
+            if let Some(item) = menu.itemAtIndex(index as isize + 2) {
+                let submenu = item.submenu().unwrap_or_else(|| {
+                    let submenu = NSMenu::new(self.mtm());
+                    item.setSubmenu(Some(&submenu));
+                    submenu
+                });
+                self.update_rows(&submenu, rows);
+            }
+        }
+    }
+
+    fn update_rows(&self, menu: &NSMenu, lines: &[String]) {
         if menu.numberOfItems() as usize != lines.len() {
             menu.removeAllItems();
             for line in lines {
-                menu.addItem(&App::get_header(self.mtm(), &line));
+                menu.addItem(&App::get_header(self.mtm(), line));
             }
         } else {
             for (index, line) in lines.iter().enumerate() {

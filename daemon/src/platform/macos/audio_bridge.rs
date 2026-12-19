@@ -1,16 +1,19 @@
-use super::audio_health::{Health, Meter, Monitor, Progress, Watch};
+use super::audio_health::{Clock, Health, Meter, Monitor, Progress, Watch};
 use anyhow::Result;
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
 use coreaudio::audio_unit::macos_helpers::audio_unit_from_device_id;
 use coreaudio::audio_unit::render_callback::{self, data};
 use coreaudio::audio_unit::{AudioUnit, Element, SampleFormat, Scope, StreamFormat};
-use coreaudio_sys::{AudioDeviceID, kAudioUnitProperty_StreamFormat};
+use coreaudio_sys::{
+    AudioConvertHostTimeToNanos, AudioDeviceID, AudioGetCurrentHostTime,
+    kAudioUnitProperty_StreamFormat,
+};
 use goxlr_usb::PID_GOXLR_FULL;
 use log::{debug, info, warn};
 use rtrb::{Consumer, RingBuffer};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
 use std::thread;
@@ -164,7 +167,7 @@ struct VirtualIds {
 }
 
 type Stereo = [f32; 2];
-type AudioArgs = render_callback::Args<data::Interleaved<f32>>;
+pub(super) type AudioArgs = render_callback::Args<data::Interleaved<f32>>;
 
 fn stream_format(channels: usize, sample_rate: f64) -> StreamFormat {
     StreamFormat {
@@ -214,8 +217,14 @@ fn set_pair(frame: &mut [f32], left: usize, pair: Stereo) {
     frame[left + 1] = pair[1];
 }
 
+fn host_ns() -> u64 {
+    unsafe { AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) }
+}
+
 // Commit a whole callback at once rather than publishing every frame separately.
 struct StereoWriter {
+    ready: Arc<AtomicBool>,
+    clock: Clock,
     queue: rtrb::Producer<Stereo>,
     meter: Arc<Meter>,
 }
@@ -223,6 +232,10 @@ struct StereoWriter {
 impl StereoWriter {
     fn write(&mut self, frames: impl ExactSizeIterator<Item = Stereo>) {
         let count = frames.len();
+        if !self.ready.load(Ordering::Acquire) || !self.meter.reader_ready.load(Relaxed) {
+            self.meter.startup_input.fetch_add(count as u64, Relaxed);
+            return;
+        }
         let available = self.queue.slots().min(count);
         if let Ok(chunk) = self.queue.write_chunk_uninit(available) {
             chunk.fill_from_iter(frames);
@@ -231,7 +244,9 @@ impl StereoWriter {
             self.meter
                 .dropped
                 .fetch_add((count - available) as u64, Relaxed);
-            self.meter.overflow.store(true, Ordering::Release);
+            if !self.meter.overflow_pending.swap(true, Ordering::Release) {
+                self.meter.overflow(RING_FRAMES - available, host_ns());
+            }
         }
     }
 }
@@ -243,7 +258,8 @@ struct StereoReader {
     step: f64,
     started: bool,
     reserve: usize,
-    recent_underrun: bool,
+    primed: bool,
+    clock: Clock,
     stable: usize,
 }
 
@@ -253,6 +269,8 @@ fn stereo_pipe(name: String, rate: f64, health: &mut Health) -> (StereoWriter, S
     health.routes.push((name, rate, reader.meter.clone()));
     (
         StereoWriter {
+            ready: health.ready.clone(),
+            clock: Clock::default(),
             queue,
             meter: reader.meter.clone(),
         },
@@ -274,49 +292,63 @@ impl StereoReader {
             step,
             started: false,
             reserve: 0,
-            recent_underrun: false,
+            primed: false,
+            clock: Clock::default(),
             stable: 0,
         }
     }
 
     fn fill(&mut self, output: &mut [f32], channels: usize) {
         let frames = output.len() / channels;
+        if !self.primed {
+            self.meter.reader_ready.store(true, Relaxed);
+        }
         // After a stalled consumer the ring contains old audio. Resume with fresh
         // samples rather than replaying the backlog into a live mic or output.
-        if self.meter.overflow.swap(false, Ordering::Acquire) {
+        if self.meter.overflow_pending.swap(false, Ordering::Acquire) {
             let stale = self.queue.slots();
             self.queue.read_chunk(stale).unwrap().commit_all();
             self.meter.dropped.fetch_add(stale as u64, Relaxed);
             self.phase = 0.0;
+            self.stable = 0;
             self.started = false;
         }
         let available = self.queue.slots();
-        let base = ((frames as f64 * self.step).ceil() as usize).max(512);
+        // Keep a full 512-frame block in reserve at 48 kHz. A 16 kHz headset
+        // already buffers 32 ms in one block; do not double that delay.
+        let minimum = if self.step == 1.0 {
+            2 * frames.max(512)
+        } else {
+            512
+        };
+        let base = ((frames as f64 * self.step).ceil() as usize).max(minimum);
         let target = (base + self.reserve).min(RING_FRAMES);
         self.meter.queued.store(available, Relaxed);
         self.meter.target.store(target, Relaxed);
-        // A short block stays queued for the next render. Count one underrun per
-        // starvation episode, and add headroom only if it happens again within 10 s.
+        // Keep partial blocks queued. Count a starvation episode only once.
         let drift = (available as f64 - target as f64) / target as f64;
         let rate = self.step * (1.0 + drift * 0.002).clamp(0.998, 1.002);
         let needed = (self.phase + frames.saturating_sub(1) as f64 * rate) as usize + 1;
         if (!self.started && available < target) || available < needed {
             output.fill(0.0);
             if self.started {
-                self.meter.underruns.fetch_add(1, Relaxed);
-                if self.recent_underrun {
-                    self.reserve = (self.reserve + 256).min(1024);
-                }
-                self.recent_underrun = true;
+                self.meter.underrun(available, host_ns());
+                self.reserve = (self.reserve + 512).min(1024);
+                self.meter
+                    .target
+                    .store((base + self.reserve).min(RING_FRAMES), Relaxed);
                 self.stable = 0;
                 self.started = false;
                 self.phase = 0.0;
             }
-            if self.recent_underrun {
+            if self.primed {
                 self.meter.missing.fetch_add(frames as u64, Relaxed);
+            } else {
+                self.meter.startup_output.fetch_add(frames as u64, Relaxed);
             }
             return;
         }
+        self.primed = true;
         self.started = true;
         // At equilibrium consume exactly one block, without popping a lookahead frame.
         let chunk = self.queue.read_chunk(available).unwrap();
@@ -351,11 +383,10 @@ impl StereoReader {
         let consumed = (self.phase as usize).min(available);
         chunk.commit(consumed);
         self.phase -= consumed as f64;
-        if self.recent_underrun || self.reserve > 0 {
+        if self.reserve > 0 {
             self.stable += frames;
-            if self.stable >= 10 * SAMPLE_RATE as usize {
-                self.reserve = self.reserve.saturating_sub(256);
-                self.recent_underrun = false;
+            if self.stable >= 120 * SAMPLE_RATE as usize {
+                self.reserve = self.reserve.saturating_sub(512);
                 self.stable = 0;
             }
         }
@@ -398,9 +429,13 @@ fn mic_unit(mic: &MicSource, health: &mut Health) -> Result<(WatchedUnit, Stereo
         input_unit(mic.device.id, channels, mic.device.sample_rate)?,
         "External mic",
     );
-    let (mut producer, reader) = stereo_pipe("External mic".into(), mic.device.sample_rate, health);
+    let rate = mic.device.sample_rate;
+    let (mut producer, reader) = stereo_pipe("External mic".into(), rate, health);
     let callbacks = unit.callbacks.clone();
     unit.unit.set_input_callback(move |args: AudioArgs| {
+        producer
+            .clock
+            .observe(&producer.meter.source, &args, rate, host_ns());
         producer.write(
             args.data
                 .buffer
@@ -483,6 +518,9 @@ impl Bridge {
             let mut unit = WatchedUnit::new(output_unit(id, route.channels)?, name);
             let callbacks = unit.callbacks.clone();
             unit.unit.set_render_callback(move |args: AudioArgs| {
+                reader
+                    .clock
+                    .observe(&reader.meter.sink, &args, SAMPLE_RATE, host_ns());
                 reader.fill(args.data.buffer, route.channels);
                 callbacks.fetch_add(1, Relaxed);
                 Ok(())
@@ -499,7 +537,11 @@ impl Bridge {
             physical_input
                 .unit
                 .set_input_callback(move |args: AudioArgs| {
+                    let now = host_ns();
                     for (route, producer) in &mut capture_producers {
+                        producer
+                            .clock
+                            .observe(&producer.meter.source, &args, SAMPLE_RATE, now);
                         producer.write(
                             args.data
                                 .buffer
@@ -527,6 +569,9 @@ impl Bridge {
             let mut unit = WatchedUnit::new(input_unit(id, 2, SAMPLE_RATE)?, name);
             let callbacks = unit.callbacks.clone();
             unit.unit.set_input_callback(move |args: AudioArgs| {
+                producer
+                    .clock
+                    .observe(&producer.meter.source, &args, SAMPLE_RATE, host_ns());
                 producer.write(
                     args.data
                         .buffer
@@ -566,6 +611,16 @@ impl Bridge {
             physical_output
                 .unit
                 .set_render_callback(move |args: AudioArgs| {
+                    let now = host_ns();
+                    for reader in playback_readers
+                        .iter_mut()
+                        .map(|(_, reader)| reader)
+                        .chain(mic_reader.iter_mut())
+                    {
+                        reader
+                            .clock
+                            .observe(&reader.meter.sink, &args, SAMPLE_RATE, now);
+                    }
                     args.data.buffer.fill(0.0);
                     // Process arbitrary callback sizes without allocating on the audio thread.
                     for chunk in args.data.buffer.chunks_mut(BLOCK * OUTPUT_CHANNELS) {
@@ -623,6 +678,8 @@ impl Bridge {
                 }
             }
         }
+        // All required units and the optional mic have completed their start attempts.
+        health.ready.store(true, Ordering::Release);
         *bridge.monitor.lock().unwrap() = health;
         Ok(bridge)
     }
@@ -1148,7 +1205,7 @@ mod tests {
         reader.fill(&mut output, 2);
         assert!(output.iter().all(|sample| *sample == 0.0));
 
-        for frame in 0..512 {
+        for frame in 0..1024 {
             producer.push([frame as f32, -(frame as f32)]).unwrap();
         }
         reader.fill(&mut output, 2);
@@ -1162,7 +1219,7 @@ mod tests {
     fn dry_mic_reader_writes_one_channel() {
         let (mut producer, consumer) = RingBuffer::new(2048);
         let mut reader = StereoReader::new(consumer);
-        for frame in 0..512 {
+        for frame in 0..1024 {
             producer.push([frame as f32, 999.0]).unwrap();
         }
         let mut output = [0.0; 64];
@@ -1198,18 +1255,51 @@ mod tests {
         assert_eq!(f32::from_bits(mic_gain_bits(500)), 2.0);
     }
 
+    fn ready_pipe() -> (super::StereoWriter, StereoReader) {
+        let mut health = super::Health::default();
+        let (writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+        health.ready.store(true, super::Relaxed);
+        reader.fill(&mut [0.0; 512], 1);
+        (writer, reader)
+    }
+
+    #[test]
+    fn startup_waits_for_units_and_consumer_without_filling_the_ring() {
+        let mut health = super::Health::default();
+        let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+        let mut out = [1.0; 512];
+        for _ in 0..13 {
+            writer.write(std::iter::repeat_n([9.0; 2], 512));
+        }
+        health.ready.store(true, super::Relaxed);
+        writer.write(std::iter::repeat_n([9.0; 2], 512));
+        reader.fill(&mut out, 1);
+        assert_eq!(reader.queue.slots(), 0);
+        assert_eq!(reader.meter.startup_input.load(super::Relaxed), 14 * 512);
+        writer.write(std::iter::repeat_n([1.0; 2], 512));
+        reader.fill(&mut out, 1);
+        assert_eq!(out, [0.0; 512]);
+        writer.write(std::iter::repeat_n([2.0; 2], 512));
+        reader.fill(&mut out, 1);
+        assert_eq!(out, [1.0; 512]);
+        assert_eq!(reader.meter.startup_output.load(super::Relaxed), 1024);
+        assert_eq!(reader.meter.missing.load(super::Relaxed), 0);
+        assert_eq!(reader.meter.dropped.load(super::Relaxed), 0);
+    }
+
     #[test]
     fn exact_blocks_survive_wraparound_without_gaps_or_resets() {
         for size in [512, 1024] {
-            let mut health = super::Health::default();
-            let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+            let (mut writer, mut reader) = ready_pipe();
             let mut out = vec![0.0; size * 2];
+            let mut sent = 0;
             for block in 0..100 {
-                let start = block * size;
-                writer.write((start..start + size).map(|i| [i as f32, -(i as f32)]));
+                let end = (block + 2) * size;
+                writer.write((sent..end).map(|i| [i as f32, -(i as f32)]));
+                sent = end;
                 reader.fill(&mut out, 2);
                 for (i, pair) in out.chunks_exact(2).enumerate() {
-                    let x = (start + i) as f32;
+                    let x = (block * size + i) as f32;
                     assert_eq!(pair, [x, -x]);
                 }
                 assert!(reader.started);
@@ -1219,64 +1309,54 @@ mod tests {
     }
 
     #[test]
-    fn repeated_starvation_adds_temporary_headroom_and_counts_lost_frames() {
-        let mut health = super::Health::default();
-        let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+    fn reserve_covers_a_late_block_without_silence() {
+        let (mut writer, mut reader) = ready_pipe();
         let mut out = [0.0; 512];
-        for _ in 0..2 {
-            writer.write(std::iter::repeat_n([1.0; 2], 512));
+        for count in [1024, 0, 1024, 512] {
+            writer.write(std::iter::repeat_n([1.0; 2], count));
             reader.fill(&mut out, 1);
-            reader.fill(&mut out, 1);
-            reader.fill(&mut out, 1);
+            assert_eq!(out, [1.0; 512]);
         }
-        assert_eq!(reader.reserve, 256);
-        assert_eq!(reader.meter.underruns.load(super::Relaxed), 2);
-        assert_eq!(reader.meter.missing.load(super::Relaxed), 2048);
-        writer.write(std::iter::repeat_n([1.0; 2], 256));
-        for _ in 0..940 {
-            writer.write(std::iter::repeat_n([1.0; 2], 512));
+        assert_eq!(reader.meter.underruns.load(super::Relaxed), 0);
+    }
+
+    #[test]
+    fn first_underrun_adds_a_block_until_two_stable_minutes() {
+        let (mut writer, mut reader) = ready_pipe();
+        let mut out = [0.0; 512];
+        writer.write(std::iter::repeat_n([1.0; 2], 1024));
+        reader.fill(&mut out, 1);
+        reader.fill(&mut out, 1);
+        reader.fill(&mut out, 1);
+        assert_eq!(reader.reserve, 512);
+        writer.write(std::iter::repeat_n([2.0; 2], 1024));
+        reader.fill(&mut out, 1);
+        assert_eq!(out, [0.0; 512]);
+        assert_eq!(reader.meter.underruns.load(super::Relaxed), 1);
+        assert_eq!(reader.meter.missing.load(super::Relaxed), 1024);
+        // The slow drift correction left one source frame in the partial block.
+        assert_eq!(reader.queue.slots(), 1025);
+        let blocks = 120 * 48000 / 512;
+        for block in 1..=blocks {
+            writer.write(std::iter::repeat_n([2.0; 2], 512));
             reader.fill(&mut out, 1);
-            assert!(out.iter().all(|&sample| sample == 1.0));
+            assert_eq!(out[0], if block == 1 { 1.0 } else { 2.0 });
+            assert!(out[1..].iter().all(|&x| x == 2.0));
+            assert_eq!(reader.reserve, if block < blocks { 512 } else { 0 });
         }
-        assert_eq!(reader.reserve, 0);
     }
 
     #[test]
     fn stalled_consumer_skips_stale_audio_after_overflow() {
-        let mut health = super::Health::default();
-        let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+        let (mut writer, mut reader) = ready_pipe();
         let mut out = [0.0; 512];
         let count = super::RING_FRAMES + 32;
         writer.write(std::iter::repeat_n([1.0; 2], count));
         reader.fill(&mut out, 1);
-        assert!(out.iter().all(|&sample| sample == 0.0));
+        assert_eq!(out, [0.0; 512]);
         assert_eq!(reader.meter.dropped.load(super::Relaxed), count as u64);
-        writer.write(std::iter::repeat_n([2.0; 2], 512));
+        writer.write(std::iter::repeat_n([2.0; 2], 1024));
         reader.fill(&mut out, 1);
-        assert!(out.iter().all(|&sample| sample == 2.0));
-    }
-
-    #[test]
-    fn stereo_reader_rebuffers_after_underrun() {
-        let (mut producer, consumer) = RingBuffer::new(2048);
-        let mut reader = StereoReader::new(consumer);
-        for _ in 0..512 {
-            producer.push([1.0, -1.0]).unwrap();
-        }
-
-        let mut output = [0.0; 1024];
-        reader.fill(&mut output, 2);
-
-        for _ in 0..128 {
-            producer.push([2.0, -2.0]).unwrap();
-        }
-        reader.fill(&mut output, 2);
-        assert!(output.iter().all(|sample| *sample == 0.0));
-
-        for _ in 0..384 {
-            producer.push([2.0, -2.0]).unwrap();
-        }
-        reader.fill(&mut output, 2);
-        assert_eq!(&output[..2], &[2.0, -2.0]);
+        assert_eq!(out, [2.0; 512]);
     }
 }

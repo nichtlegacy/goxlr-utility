@@ -19,14 +19,35 @@ render, its target in source frames, and the corresponding queued time at the
 source sample rate. This measures the bridge queue only. It excludes USB,
 driver and application latency.
 
-- **Underruns** count interruptions after playback starts. **Missing** counts
-  output frames filled with silence while waiting for the queue to refill.
-- **Dropped** counts source frames rejected on overflow and stale frames
-  discarded on recovery. Counters reset when the bridge is rebuilt, including
-  after a route change.
-- A second underrun within ten seconds of rendered audio increases the target
-  by 256 source frames, up to 1,024 extra. Each ten stable seconds removes
-  one step. A full 512- or 1,024-frame block needs no extra lookahead frame.
+For the standard 512-frame GoXLR callback at 48 kHz, the bridge waits for
+1,024 frames before the first render. This leaves one block in reserve and
+adds about 10.7 ms compared with the old single-block target. Larger 48 kHz
+render blocks use a two-block target within the 4,096-frame ring. A resampled
+16 kHz headset keeps its 512-source-frame minimum (32 ms).
+
+The first underrun adds 512 source frames to that route's target, up to 1,024
+extra. Each 120 seconds of stable rendered audio removes one step. The target
+never falls below the route's base. While refilling, the reader retains partial
+blocks and sends silence.
+
+Open a channel in **Audio Health** to examine its counters. They reset when
+the bridge is rebuilt, including after a route change.
+
+- **Startup** separates source frames skipped until all units have completed
+  their start attempts and the route's reader has run, and output frames
+  silenced during initial buffering.
+- **Underruns** count starvation episodes after the first successful render.
+  The menu shows the last minute, last hour (one-second buckets), and total.
+  **Missing** counts silent output frames during runtime refills.
+- **Dropped** counts rejected source frames and stale frames flushed after an
+  overflow. Each event type shows its last local time, queue depth before the
+  failed read or write, and input/output callback delay. Delay estimates use
+  the excess over the preceding block's nominal duration or the overdue time
+  of an outstanding callback. They are not measurements of audible latency.
+- **Source vs output clock** compares sample and host timestamp deltas over
+  ten-second windows, normalized by each endpoint's nominal rate. Positive
+  ppm means the source runs faster. Missing or discontinuous timestamps reset
+  the measurement. The estimate is diagnostic only.
 
 The bridge checks callback progress every two seconds. If a unit stays stuck
 for four seconds after the first unchanged check, the bridge tries to stop and
