@@ -17,6 +17,7 @@ struct GoXLRProcessTap {
     bool started = false;
     std::atomic<float> gain{1.0f};
     std::atomic<float> peak{0.0f};
+    std::atomic<bool> metering{false};
 };
 
 static void destroy(GoXLRProcessTap *tap) {
@@ -39,6 +40,7 @@ static OSStatus render(AudioObjectID, const AudioTimeStamp *, const AudioBufferL
                        const AudioTimeStamp *, void *context) {
     auto *tap = static_cast<GoXLRProcessTap *>(context);
     const float gain = tap->gain.load(std::memory_order_relaxed);
+    const bool metering = tap->metering.load(std::memory_order_relaxed);
     float peak = 0.0f;
     for (UInt32 i = 0; i < output->mNumberBuffers; ++i) {
         AudioBuffer &out = output->mBuffers[i];
@@ -47,18 +49,28 @@ static OSStatus render(AudioObjectID, const AudioTimeStamp *, const AudioBufferL
         const UInt32 bytes = in && in->mData ? std::min(in->mDataByteSize, out.mDataByteSize) : 0;
         const float *source = in ? static_cast<const float *>(in->mData) : nullptr;
         float *target = static_cast<float *>(out.mData);
-        for (UInt32 sample = 0; sample < bytes / sizeof(float); ++sample) {
-            float value = source[sample] * gain;
-            if (gain > 1.0f && std::fabs(value) > 0.8f) {
-                const float magnitude = 0.8f + 0.2f * std::tanh((std::fabs(value) - 0.8f) / 0.2f);
-                value = std::copysign(std::min(magnitude, 1.0f), value);
+        // Preserve the first sound after a pause without scanning idle taps for peaks.
+        if (gain == 0.0f || bytes == 0) {
+            std::memset(target, 0, out.mDataByteSize);
+            continue;
+        }
+        if (!metering && gain == 1.0f) {
+            std::memmove(target, source, bytes);
+        } else {
+            for (UInt32 sample = 0; sample < bytes / sizeof(float); ++sample) {
+                float value = source[sample] * gain;
+                if (gain > 1.0f && std::fabs(value) > 0.8f) {
+                    const float magnitude = 0.8f + 0.2f * std::tanh((std::fabs(value) - 0.8f) / 0.2f);
+                    value = std::copysign(std::min(magnitude, 1.0f), value);
+                }
+                target[sample] = value;
+                if (metering) peak = std::max(peak, std::fabs(value));
             }
-            target[sample] = value;
-            peak = std::max(peak, std::fabs(value));
         }
         if (bytes < out.mDataByteSize)
             std::memset(static_cast<char *>(out.mData) + bytes, 0, out.mDataByteSize - bytes);
     }
+    if (!metering) return noErr;
     float recorded = tap->peak.load(std::memory_order_relaxed);
     while (recorded < peak && !tap->peak.compare_exchange_weak(recorded, peak,
                                                                 std::memory_order_relaxed)) {}
@@ -174,8 +186,10 @@ extern "C" void goxlr_process_tap_gain(GoXLRProcessTap *tap, float gain) {
     tap->gain.store(gain, std::memory_order_relaxed);
 }
 
-extern "C" float goxlr_process_tap_take_peak(GoXLRProcessTap *tap) {
-    return tap->peak.exchange(0.0f, std::memory_order_relaxed);
+extern "C" float goxlr_process_tap_take_peak(GoXLRProcessTap *tap, bool enabled) {
+    const bool wasEnabled = tap->metering.exchange(enabled, std::memory_order_relaxed);
+    const float peak = tap->peak.exchange(0.0f, std::memory_order_relaxed);
+    return wasEnabled && enabled ? peak : 0.0f;
 }
 
 extern "C" bool goxlr_process_tap_alive(GoXLRProcessTap *tap) {

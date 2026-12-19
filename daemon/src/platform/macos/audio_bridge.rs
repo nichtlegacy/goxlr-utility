@@ -1,3 +1,4 @@
+use super::audio_health::{Health, Meter, Monitor, Progress, Watch};
 use anyhow::Result;
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
 use coreaudio::audio_unit::macos_helpers::audio_unit_from_device_id;
@@ -10,6 +11,7 @@ use rtrb::{Consumer, RingBuffer};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ use crate::shutdown::Shutdown;
 use goxlr_ipc::{MacosInputDevice, MacosMicForward};
 
 const SAMPLE_RATE: f64 = 48_000.0;
-const RING_FRAMES: usize = 2048;
+const RING_FRAMES: usize = 4096;
 const INPUT_CHANNELS: usize = 23;
 const OUTPUT_CHANNELS: usize = 10;
 pub(crate) const CAPTURE_COUNT: usize = 12;
@@ -45,6 +47,7 @@ const APPS_CHANGED_DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 struct CaptureRoute {
+    name: &'static str,
     bridge_uid: &'static str,
     physical_channel: usize,
     channels: usize,
@@ -52,61 +55,73 @@ struct CaptureRoute {
 
 const CAPTURE_ROUTES: [CaptureRoute; CAPTURE_COUNT] = [
     CaptureRoute {
+        name: "Broadcast Mix",
         bridge_uid: "GoXLRVirtual::BroadcastMix::Bridge",
         physical_channel: 0,
         channels: 2,
     },
     CaptureRoute {
+        name: "Microphone",
         bridge_uid: "GoXLRVirtual::Microphone::Bridge",
         physical_channel: 2,
         channels: 2,
     },
     CaptureRoute {
+        name: "Sampler Capture",
         bridge_uid: "GoXLRVirtual::SamplerCapture::Bridge",
         physical_channel: 4,
         channels: 2,
     },
     CaptureRoute {
+        name: "Chat Mic",
         bridge_uid: "GoXLRVirtual::ChatMic::Bridge",
         physical_channel: 6,
         channels: 2,
     },
     CaptureRoute {
+        name: "System Capture",
         bridge_uid: "GoXLRVirtual::SystemCapture::Bridge",
         physical_channel: 8,
         channels: 2,
     },
     CaptureRoute {
+        name: "Game Capture",
         bridge_uid: "GoXLRVirtual::GameCapture::Bridge",
         physical_channel: 10,
         channels: 2,
     },
     CaptureRoute {
+        name: "Chat Capture",
         bridge_uid: "GoXLRVirtual::ChatCapture::Bridge",
         physical_channel: 12,
         channels: 2,
     },
     CaptureRoute {
+        name: "Music Capture",
         bridge_uid: "GoXLRVirtual::MusicCapture::Bridge",
         physical_channel: 14,
         channels: 2,
     },
     CaptureRoute {
+        name: "Sample Capture",
         bridge_uid: "GoXLRVirtual::SampleCapture::Bridge",
         physical_channel: 16,
         channels: 2,
     },
     CaptureRoute {
+        name: "Line-In",
         bridge_uid: "GoXLRVirtual::LineIn::Bridge",
         physical_channel: 18,
         channels: 2,
     },
     CaptureRoute {
+        name: "Console",
         bridge_uid: "GoXLRVirtual::Console::Bridge",
         physical_channel: 20,
         channels: 2,
     },
     CaptureRoute {
+        name: "Dry Mic",
         bridge_uid: "GoXLRVirtual::DryMic::Bridge",
         physical_channel: 22,
         channels: 1,
@@ -199,72 +214,168 @@ fn set_pair(frame: &mut [f32], left: usize, pair: Stereo) {
     frame[left + 1] = pair[1];
 }
 
-// The GoXLR and virtual devices have independent clocks. Keep a small backlog
-// and interpolate at a slightly adjusted rate instead of periodically losing a
-// whole audio block when their clocks drift apart. A source at another sample rate advances by
-// `step` source frames per output frame.
+// Commit a whole callback at once rather than publishing every frame separately.
+struct StereoWriter {
+    queue: rtrb::Producer<Stereo>,
+    meter: Arc<Meter>,
+}
+
+impl StereoWriter {
+    fn write(&mut self, frames: impl ExactSizeIterator<Item = Stereo>) {
+        let count = frames.len();
+        let available = self.queue.slots().min(count);
+        if let Ok(chunk) = self.queue.write_chunk_uninit(available) {
+            chunk.fill_from_iter(frames);
+        }
+        if available < count {
+            self.meter
+                .dropped
+                .fetch_add((count - available) as u64, Relaxed);
+            self.meter.overflow.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct StereoReader {
     queue: Consumer<Stereo>,
-    current: Stereo,
-    next: Stereo,
-    phase: f32,
-    step: f32,
+    meter: Arc<Meter>,
+    phase: f64,
+    step: f64,
     started: bool,
+    reserve: usize,
+    recent_underrun: bool,
+    stable: usize,
+}
+
+fn stereo_pipe(name: String, rate: f64, health: &mut Health) -> (StereoWriter, StereoReader) {
+    let (queue, consumer) = RingBuffer::new(RING_FRAMES);
+    let reader = StereoReader::with_step(consumer, rate / SAMPLE_RATE);
+    health.routes.push((name, rate, reader.meter.clone()));
+    (
+        StereoWriter {
+            queue,
+            meter: reader.meter.clone(),
+        },
+        reader,
+    )
 }
 
 impl StereoReader {
+    #[cfg(test)]
     fn new(queue: Consumer<Stereo>) -> Self {
         Self::with_step(queue, 1.0)
     }
 
-    fn with_step(queue: Consumer<Stereo>, step: f32) -> Self {
+    fn with_step(queue: Consumer<Stereo>, step: f64) -> Self {
         Self {
             queue,
-            current: [0.0; 2],
-            next: [0.0; 2],
+            meter: Arc::default(),
             phase: 0.0,
             step,
             started: false,
+            reserve: 0,
+            recent_underrun: false,
+            stable: 0,
         }
     }
 
     fn fill(&mut self, output: &mut [f32], channels: usize) {
-        const TARGET: usize = 512;
-        if !self.started {
-            if self.queue.slots() < TARGET {
-                output.fill(0.0);
-                return;
-            }
-            self.current = self.queue.pop().unwrap_or([0.0; 2]);
-            self.next = self.queue.pop().unwrap_or(self.current);
-            self.started = true;
+        let frames = output.len() / channels;
+        // After a stalled consumer the ring contains old audio. Resume with fresh
+        // samples rather than replaying the backlog into a live mic or output.
+        if self.meter.overflow.swap(false, Ordering::Acquire) {
+            let stale = self.queue.slots();
+            self.queue.read_chunk(stale).unwrap().commit_all();
+            self.meter.dropped.fetch_add(stale as u64, Relaxed);
+            self.phase = 0.0;
+            self.started = false;
         }
+        let available = self.queue.slots();
+        let base = ((frames as f64 * self.step).ceil() as usize).max(512);
+        let target = (base + self.reserve).min(RING_FRAMES);
+        self.meter.queued.store(available, Relaxed);
+        self.meter.target.store(target, Relaxed);
+        // A short block stays queued for the next render. Count one underrun per
+        // starvation episode, and add headroom only if it happens again within 10 s.
+        let drift = (available as f64 - target as f64) / target as f64;
+        let rate = self.step * (1.0 + drift * 0.002).clamp(0.998, 1.002);
+        let needed = (self.phase + frames.saturating_sub(1) as f64 * rate) as usize + 1;
+        if (!self.started && available < target) || available < needed {
+            output.fill(0.0);
+            if self.started {
+                self.meter.underruns.fetch_add(1, Relaxed);
+                if self.recent_underrun {
+                    self.reserve = (self.reserve + 256).min(1024);
+                }
+                self.recent_underrun = true;
+                self.stable = 0;
+                self.started = false;
+                self.phase = 0.0;
+            }
+            if self.recent_underrun {
+                self.meter.missing.fetch_add(frames as u64, Relaxed);
+            }
+            return;
+        }
+        self.started = true;
+        // At equilibrium consume exactly one block, without popping a lookahead frame.
+        let chunk = self.queue.read_chunk(available).unwrap();
+        let (first, second) = chunk.as_slices();
+        if rate == 1.0 && self.phase == 0.0 {
+            for (dst, src) in output
+                .chunks_exact_mut(channels)
+                .zip(first.iter().chain(second))
+            {
+                dst.copy_from_slice(&src[..channels]);
+            }
+            self.phase = frames as f64;
+        } else {
+            let at = |i: usize| {
+                if i < first.len() {
+                    first[i]
+                } else {
+                    second[i - first.len()]
+                }
+            };
+            for frame in output.chunks_exact_mut(channels) {
+                let i = (self.phase as usize).min(available - 1);
+                let a = at(i);
+                let b = at((i + 1).min(available - 1));
+                let fraction = (self.phase - i as f64) as f32;
+                for ch in 0..channels {
+                    frame[ch] = a[ch] + (b[ch] - a[ch]) * fraction;
+                }
+                self.phase += rate;
+            }
+        }
+        let consumed = (self.phase as usize).min(available);
+        chunk.commit(consumed);
+        self.phase -= consumed as f64;
+        if self.recent_underrun || self.reserve > 0 {
+            self.stable += frames;
+            if self.stable >= 10 * SAMPLE_RATE as usize {
+                self.reserve = self.reserve.saturating_sub(256);
+                self.recent_underrun = false;
+                self.stable = 0;
+            }
+        }
+    }
+}
 
-        let backlog = self.queue.slots() as f32;
-        let rate = self.step
-            * (1.0 + (backlog - TARGET as f32) / TARGET as f32 * 0.002).clamp(0.998, 1.002);
-        let mut frames = output.chunks_exact_mut(channels);
-        while let Some(frame) = frames.next() {
-            frame[0] = self.current[0] + (self.next[0] - self.current[0]) * self.phase;
-            if channels == 2 {
-                frame[1] = self.current[1] + (self.next[1] - self.current[1]) * self.phase;
-            }
-            self.phase += rate;
-            while self.phase >= 1.0 {
-                self.phase -= 1.0;
-                self.current = self.next;
-                let Ok(next) = self.queue.pop() else {
-                    self.started = false;
-                    self.current = [0.0; 2];
-                    self.next = [0.0; 2];
-                    self.phase = 0.0;
-                    for frame in frames {
-                        frame.fill(0.0);
-                    }
-                    return;
-                };
-                self.next = next;
-            }
+struct WatchedUnit {
+    unit: AudioUnit,
+    name: &'static str,
+    callbacks: Arc<AtomicU64>,
+    watch: Watch,
+}
+
+impl WatchedUnit {
+    fn new(unit: AudioUnit, name: &'static str) -> Self {
+        Self {
+            unit,
+            name,
+            callbacks: Arc::default(),
+            watch: Watch::new(),
         }
     }
 }
@@ -281,29 +392,33 @@ fn mic_gain_bits(volume: u16) -> u32 {
 }
 
 // Opens the microphone and queues its audio as stereo frames, read back at the GoXLR's rate.
-fn mic_unit(mic: &MicSource) -> Result<(AudioUnit, StereoReader)> {
+fn mic_unit(mic: &MicSource, health: &mut Health) -> Result<(WatchedUnit, StereoReader)> {
     let channels = mic.device.channels;
-    let (mut producer, consumer) = RingBuffer::<Stereo>::new(RING_FRAMES);
-    let mut unit = input_unit(mic.device.id, channels, mic.device.sample_rate)?;
-    unit.set_input_callback(move |args: AudioArgs| {
-        for frame in args
-            .data
-            .buffer
-            .chunks_exact(channels)
-            .take(args.num_frames)
-        {
-            // Headset microphones are mono, mix a stereo input down so both sides count.
-            let sample = if channels > 1 {
-                (frame[0] + frame[1]) * 0.5
-            } else {
-                frame[0]
-            };
-            let _ = producer.push([sample; 2]);
-        }
+    let mut unit = WatchedUnit::new(
+        input_unit(mic.device.id, channels, mic.device.sample_rate)?,
+        "External mic",
+    );
+    let (mut producer, reader) = stereo_pipe("External mic".into(), mic.device.sample_rate, health);
+    let callbacks = unit.callbacks.clone();
+    unit.unit.set_input_callback(move |args: AudioArgs| {
+        producer.write(
+            args.data
+                .buffer
+                .chunks_exact(channels)
+                .take(args.num_frames)
+                .map(|frame| {
+                    let sample = if channels > 1 {
+                        (frame[0] + frame[1]) * 0.5
+                    } else {
+                        frame[0]
+                    };
+                    [sample; 2]
+                }),
+        );
+        callbacks.fetch_add(1, Relaxed);
         Ok(())
     })?;
-    let step = (mic.device.sample_rate / SAMPLE_RATE) as f32;
-    Ok((unit, StereoReader::with_step(consumer, step)))
+    Ok((unit, reader))
 }
 
 struct Bridge {
@@ -312,10 +427,34 @@ struct Bridge {
     routes: u32,
     // The microphone being forwarded, `None` if none was asked for or it failed to open.
     mic: Option<MicSource>,
-    units: Vec<AudioUnit>,
+    units: Vec<WatchedUnit>,
+    monitor: Monitor,
 }
 
 impl Bridge {
+    // Only the bridge thread touches AudioUnits. Silence still advances the callback count.
+    fn check_progress(&mut self, now: Instant) {
+        let mut stalled = Vec::new();
+        let mut attempts = 0;
+        for stream in &mut self.units {
+            let progress = stream.watch.check(stream.callbacks.load(Relaxed), now);
+            if progress != Progress::Running {
+                stalled.push(stream.name.to_owned());
+            }
+            if progress == Progress::Restart {
+                attempts += 1;
+                warn!("No callbacks from {}, restarting AudioUnit", stream.name);
+                let _ = stream.unit.stop();
+                if let Err(error) = stream.unit.start() {
+                    warn!("Unable to restart {}: {error}", stream.name);
+                }
+            }
+        }
+        let mut health = self.monitor.lock().unwrap();
+        health.stalled = stalled;
+        health.restarts += attempts;
+    }
+
     fn start(
         physical_uid: String,
         physical: AudioDeviceID,
@@ -323,10 +462,10 @@ impl Bridge {
         routes: u32,
         mic: Option<&MicSource>,
         mic_gain: Arc<AtomicU32>,
+        monitor: Monitor,
     ) -> Result<Self> {
-        let mut physical_input = input_unit(physical, INPUT_CHANNELS, SAMPLE_RATE)?;
-        let mut physical_output = output_unit(physical, OUTPUT_CHANNELS)?;
-
+        let mut health = Health::default();
+        let mut units = Vec::new();
         let mut capture_producers = Vec::with_capacity(CAPTURE_COUNT);
         let mut capture_units = Vec::with_capacity(CAPTURE_COUNT);
         for (index, (route, id)) in CAPTURE_ROUTES
@@ -337,53 +476,77 @@ impl Bridge {
             if routes & (1 << index) == 0 {
                 continue;
             }
-            let (producer, consumer) = RingBuffer::<Stereo>::new(RING_FRAMES);
+            let name = route.name;
+            let (producer, mut reader) =
+                stereo_pipe(format!("In · {name}"), SAMPLE_RATE, &mut health);
             capture_producers.push((route, producer));
-            let mut reader = StereoReader::new(consumer);
-            let mut unit = output_unit(id, route.channels)?;
-            unit.set_render_callback(move |args: AudioArgs| {
+            let mut unit = WatchedUnit::new(output_unit(id, route.channels)?, name);
+            let callbacks = unit.callbacks.clone();
+            unit.unit.set_render_callback(move |args: AudioArgs| {
                 reader.fill(args.data.buffer, route.channels);
+                callbacks.fetch_add(1, Relaxed);
                 Ok(())
             })?;
             capture_units.push(unit);
         }
 
-        physical_input.set_input_callback(move |args: AudioArgs| {
-            for frame in args
-                .data
-                .buffer
-                .chunks_exact(INPUT_CHANNELS)
-                .take(args.num_frames)
-            {
-                for (route, producer) in &mut capture_producers {
-                    let _ = producer.push(capture_pair(frame, *route));
-                }
-            }
-            Ok(())
-        })?;
+        if !capture_producers.is_empty() {
+            let mut physical_input = WatchedUnit::new(
+                input_unit(physical, INPUT_CHANNELS, SAMPLE_RATE)?,
+                "USB input",
+            );
+            let callbacks = physical_input.callbacks.clone();
+            physical_input
+                .unit
+                .set_input_callback(move |args: AudioArgs| {
+                    for (route, producer) in &mut capture_producers {
+                        producer.write(
+                            args.data
+                                .buffer
+                                .chunks_exact(INPUT_CHANNELS)
+                                .take(args.num_frames)
+                                .map(|frame| capture_pair(frame, *route)),
+                        );
+                    }
+                    callbacks.fetch_add(1, Relaxed);
+                    Ok(())
+                })?;
+            units.push(physical_input);
+            units.extend(capture_units);
+        }
 
         let mut playback_readers = Vec::with_capacity(PLAYBACK_COUNT);
-        let mut playback_units = Vec::with_capacity(PLAYBACK_COUNT);
+
         for (index, id) in virtual_ids.playbacks.into_iter().enumerate() {
             if routes & (1 << (CAPTURE_COUNT + index)) == 0 {
                 continue;
             }
-            let (mut producer, consumer) = RingBuffer::<Stereo>::new(RING_FRAMES);
-            let mut unit = input_unit(id, 2, SAMPLE_RATE)?;
-            unit.set_input_callback(move |args: AudioArgs| {
-                for frame in args.data.buffer.chunks_exact(2).take(args.num_frames) {
-                    let _ = producer.push([frame[0], frame[1]]);
-                }
+            let name = PLAYBACK_NAMES[index];
+            let (mut producer, reader) =
+                stereo_pipe(format!("Out · {name}"), SAMPLE_RATE, &mut health);
+            let mut unit = WatchedUnit::new(input_unit(id, 2, SAMPLE_RATE)?, name);
+            let callbacks = unit.callbacks.clone();
+            unit.unit.set_input_callback(move |args: AudioArgs| {
+                producer.write(
+                    args.data
+                        .buffer
+                        .chunks_exact(2)
+                        .take(args.num_frames)
+                        .map(|frame| [frame[0], frame[1]]),
+                );
+                callbacks.fetch_add(1, Relaxed);
                 Ok(())
             })?;
-            playback_readers.push((index, StereoReader::new(consumer)));
-            playback_units.push(unit);
+            playback_readers.push((index, reader));
+            units.push(unit);
         }
 
-        // A microphone that fails to open shouldn't take the GoXLR's own audio down with it.
-        let (mic_unit, mut mic_reader, mic) = match mic.map(|mic| (mic, mic_unit(mic))) {
+        let route_count = health.routes.len();
+        let (mic_unit, mut mic_reader, mic) = match mic.map(|mic| (mic, mic_unit(mic, &mut health)))
+        {
             Some((mic, Ok((unit, reader)))) => (Some(unit), Some(reader), Some(mic.clone())),
             Some((mic, Err(error))) => {
+                health.routes.truncate(route_count);
                 warn!("Unable to forward {}: {error}", mic.device.name);
                 (None, None, None)
             }
@@ -393,53 +556,56 @@ impl Bridge {
             .as_ref()
             .map_or(0, |mic| PLAYBACK_ROUTES[mic.route].physical_channel);
 
-        let mut output_blocks = Box::new([[0.0f32; 1024]; PLAYBACK_COUNT]);
-        let mut mic_block = Box::new([0.0f32; 1024]);
-        physical_output.set_render_callback(move |args: AudioArgs| {
-            args.data.buffer.fill(0.0);
-            // Process arbitrary callback sizes without allocating on the audio thread.
-            for chunk in args.data.buffer.chunks_mut(512 * OUTPUT_CHANNELS) {
-                let frames = chunk.len() / OUTPUT_CHANNELS;
-                for (route_index, reader) in &mut playback_readers {
-                    reader.fill(&mut output_blocks[*route_index][..frames * 2], 2);
-                }
-                for (index, frame) in chunk.chunks_exact_mut(OUTPUT_CHANNELS).enumerate() {
-                    for (route_index, _) in &playback_readers {
-                        let route = PLAYBACK_ROUTES[*route_index];
-                        let block = &output_blocks[*route_index];
-                        set_pair(
-                            frame,
-                            route.physical_channel,
-                            [block[index * 2], block[index * 2 + 1]],
-                        );
+        if !playback_readers.is_empty() || mic_reader.is_some() {
+            let mut physical_output =
+                WatchedUnit::new(output_unit(physical, OUTPUT_CHANNELS)?, "USB output");
+            let callbacks = physical_output.callbacks.clone();
+            // One reusable stereo block, including for 192 kHz microphones (4:1).
+            const BLOCK: usize = 1024;
+            let mut block = Box::new([0.0f32; BLOCK * 2]);
+            physical_output
+                .unit
+                .set_render_callback(move |args: AudioArgs| {
+                    args.data.buffer.fill(0.0);
+                    // Process arbitrary callback sizes without allocating on the audio thread.
+                    for chunk in args.data.buffer.chunks_mut(BLOCK * OUTPUT_CHANNELS) {
+                        let frames = chunk.len() / OUTPUT_CHANNELS;
+                        for (route_index, reader) in &mut playback_readers {
+                            reader.fill(&mut block[..frames * 2], 2);
+                            let left = PLAYBACK_ROUTES[*route_index].physical_channel;
+                            for (frame, pair) in chunk
+                                .chunks_exact_mut(OUTPUT_CHANNELS)
+                                .zip(block.chunks_exact(2))
+                            {
+                                set_pair(frame, left, [pair[0], pair[1]]);
+                            }
+                        }
+                        if let Some(reader) = &mut mic_reader {
+                            reader.fill(&mut block[..frames * 2], 2);
+                            let gain = f32::from_bits(mic_gain.load(Ordering::Relaxed));
+                            for (index, frame) in
+                                chunk.chunks_exact_mut(OUTPUT_CHANNELS).enumerate()
+                            {
+                                frame[mic_left] += block[index * 2] * gain;
+                                frame[mic_left + 1] += block[index * 2 + 1] * gain;
+                            }
+                        }
                     }
-                }
-                if let Some(reader) = &mut mic_reader {
-                    reader.fill(&mut mic_block[..frames * 2], 2);
-                    let gain = f32::from_bits(mic_gain.load(Ordering::Relaxed));
-                    for (index, frame) in chunk.chunks_exact_mut(OUTPUT_CHANNELS).enumerate() {
-                        frame[mic_left] += mic_block[index * 2] * gain;
-                        frame[mic_left + 1] += mic_block[index * 2 + 1] * gain;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-
-        let mut units = Vec::with_capacity(2 + routes.count_ones() as usize);
-        units.push(physical_input);
-        units.extend(capture_units);
-        units.extend(playback_units);
-        units.push(physical_output);
+                    callbacks.fetch_add(1, Relaxed);
+                    Ok(())
+                })?;
+            units.push(physical_output);
+        }
         let mut bridge = Self {
             physical_uid,
             physical_id: physical,
             routes,
             mic,
             units: Vec::with_capacity(units.len() + 1),
+            monitor,
         };
         for mut unit in units {
-            unit.start()?;
+            unit.unit.start()?;
             bridge.units.push(unit);
         }
 
@@ -447,23 +613,26 @@ impl Bridge {
         // re-plugged). Keep the GoXLR's own audio running; with `mic: None` the loop marks the
         // forward as failed and retries it once the device or the settings change.
         if let Some(mut unit) = mic_unit {
-            match unit.start() {
+            match unit.unit.start() {
                 Ok(()) => bridge.units.push(unit),
                 Err(error) => {
+                    health.routes.truncate(route_count);
                     if let Some(mic) = bridge.mic.take() {
                         warn!("Unable to start forwarding {}: {error}", mic.device.name);
                     }
                 }
             }
         }
+        *bridge.monitor.lock().unwrap() = health;
         Ok(bridge)
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        *self.monitor.lock().unwrap() = Health::default();
         for unit in self.units.iter_mut().rev() {
-            let _ = unit.stop();
+            let _ = unit.unit.stop();
         }
     }
 }
@@ -669,6 +838,7 @@ fn bridge_loop(
     let mut retry_at: Option<Instant> = None;
     let mut next_tick = Instant::now();
     let mut next_levels = Instant::now();
+    let mut metering = false;
     // Tick every 2 seconds until a stop is sent (or the sender goes away), and read the app
     // levels in between while a client wants them.
     loop {
@@ -679,7 +849,7 @@ fn bridge_loop(
         }
         match signals.recv_timeout(wait) {
             Err(RecvTimeoutError::Timeout) => {}
-            Ok(BridgeSignal::Levels) => continue,
+            Ok(BridgeSignal::Levels) => {}
             Ok(signal @ (BridgeSignal::Refresh | BridgeSignal::AppsChanged)) => {
                 // A rule changed in the tray (apply it to the apps we already know about), or
                 // an app started or stopped using audio (list them again first).
@@ -712,11 +882,15 @@ fn bridge_loop(
                 {
                     report_error(&mut last_error, error.to_string());
                 }
-                continue;
             }
             Ok(BridgeSignal::Stop) | Err(RecvTimeoutError::Disconnected) => break,
         }
-        if app_audio.levels_wanted() && Instant::now() >= next_levels {
+        let wanted = app_audio.levels_wanted();
+        if metering && !wanted {
+            taps.stop_metering();
+        }
+        metering = wanted;
+        if wanted && Instant::now() >= next_levels {
             next_levels = Instant::now() + LEVEL_INTERVAL;
             // Without the plug-in there's nothing to read.
             if ids.is_some()
@@ -840,7 +1014,9 @@ fn bridge_loop(
             active = None;
             taps.clear();
         }
-        if active.is_none() {
+        if let Some(bridge) = active.as_mut() {
+            bridge.check_progress(Instant::now());
+        } else {
             let Some(physical_id) = physical_id else {
                 continue;
             };
@@ -854,6 +1030,7 @@ fn bridge_loop(
                 routes,
                 mic.as_ref(),
                 mic_gain.clone(),
+                app_audio.health.clone(),
             ) {
                 Ok(bridge) => {
                     info!("GoXLR virtual audio bridge started");
@@ -1019,6 +1196,64 @@ mod tests {
         assert_eq!(f32::from_bits(mic_gain_bits(100)), 1.0);
         assert_eq!(f32::from_bits(mic_gain_bits(50)), 0.5);
         assert_eq!(f32::from_bits(mic_gain_bits(500)), 2.0);
+    }
+
+    #[test]
+    fn exact_blocks_survive_wraparound_without_gaps_or_resets() {
+        for size in [512, 1024] {
+            let mut health = super::Health::default();
+            let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+            let mut out = vec![0.0; size * 2];
+            for block in 0..100 {
+                let start = block * size;
+                writer.write((start..start + size).map(|i| [i as f32, -(i as f32)]));
+                reader.fill(&mut out, 2);
+                for (i, pair) in out.chunks_exact(2).enumerate() {
+                    let x = (start + i) as f32;
+                    assert_eq!(pair, [x, -x]);
+                }
+                assert!(reader.started);
+            }
+            assert_eq!(reader.meter.underruns.load(super::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn repeated_starvation_adds_temporary_headroom_and_counts_lost_frames() {
+        let mut health = super::Health::default();
+        let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+        let mut out = [0.0; 512];
+        for _ in 0..2 {
+            writer.write(std::iter::repeat_n([1.0; 2], 512));
+            reader.fill(&mut out, 1);
+            reader.fill(&mut out, 1);
+            reader.fill(&mut out, 1);
+        }
+        assert_eq!(reader.reserve, 256);
+        assert_eq!(reader.meter.underruns.load(super::Relaxed), 2);
+        assert_eq!(reader.meter.missing.load(super::Relaxed), 2048);
+        writer.write(std::iter::repeat_n([1.0; 2], 256));
+        for _ in 0..940 {
+            writer.write(std::iter::repeat_n([1.0; 2], 512));
+            reader.fill(&mut out, 1);
+            assert!(out.iter().all(|&sample| sample == 1.0));
+        }
+        assert_eq!(reader.reserve, 0);
+    }
+
+    #[test]
+    fn stalled_consumer_skips_stale_audio_after_overflow() {
+        let mut health = super::Health::default();
+        let (mut writer, mut reader) = super::stereo_pipe("Test".into(), 48000.0, &mut health);
+        let mut out = [0.0; 512];
+        let count = super::RING_FRAMES + 32;
+        writer.write(std::iter::repeat_n([1.0; 2], count));
+        reader.fill(&mut out, 1);
+        assert!(out.iter().all(|&sample| sample == 0.0));
+        assert_eq!(reader.meter.dropped.load(super::Relaxed), count as u64);
+        writer.write(std::iter::repeat_n([2.0; 2], 512));
+        reader.fill(&mut out, 1);
+        assert!(out.iter().all(|&sample| sample == 2.0));
     }
 
     #[test]

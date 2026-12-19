@@ -17,7 +17,7 @@ unsafe extern "C" {
         error: *mut i32,
     ) -> *mut c_void;
     fn goxlr_process_tap_gain(tap: *mut c_void, gain: f32);
-    fn goxlr_process_tap_take_peak(tap: *mut c_void) -> f32;
+    fn goxlr_process_tap_take_peak(tap: *mut c_void, enabled: bool) -> f32;
     fn goxlr_process_tap_alive(tap: *mut c_void) -> bool;
     fn goxlr_process_tap_destroy(tap: *mut c_void);
 }
@@ -37,8 +37,8 @@ impl Tap {
         unsafe { goxlr_process_tap_gain(self.pointer.as_ptr(), gain) }
     }
 
-    fn take_peak(&self) -> f32 {
-        unsafe { goxlr_process_tap_take_peak(self.pointer.as_ptr()) }
+    fn take_peak(&self, enabled: bool) -> f32 {
+        unsafe { goxlr_process_tap_take_peak(self.pointer.as_ptr(), enabled) }
     }
 }
 
@@ -69,13 +69,19 @@ impl TapManager {
     pub fn take_levels(&self) -> HashMap<String, f32> {
         let mut levels = HashMap::<String, f32>::new();
         for tap in self.active.values() {
-            let peak = tap.take_peak().min(1.0);
+            let peak = tap.take_peak(true).min(1.0);
             if peak > 0.0 {
                 let entry = levels.entry(tap.bundle_id.clone()).or_default();
                 *entry = entry.max(peak);
             }
         }
         levels
+    }
+
+    pub fn stop_metering(&self) {
+        for tap in self.active.values() {
+            tap.take_peak(false);
+        }
     }
 
     pub fn clear(&mut self) {

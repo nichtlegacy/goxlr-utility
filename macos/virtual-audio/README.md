@@ -11,6 +11,34 @@ from a separate `GoXLR Audio Bridge.app` inside the Utility app so macOS treats
 its microphone permission separately and opening `GoXLR Utility.app` still
 opens the UI. The helper bundle includes `NSMicrophoneUsageDescription`.
 
+## Audio Health
+
+Open **Audio Health** from the macOS menu bar. The submenu refreshes once per
+second while open. Each enabled route shows the queue depth before the last
+render, its target in source frames, and the corresponding queued time at the
+source sample rate. This measures the bridge queue only. It excludes USB,
+driver and application latency.
+
+- **Underruns** count interruptions after playback starts. **Missing** counts
+  output frames filled with silence while waiting for the queue to refill.
+- **Dropped** counts source frames rejected on overflow and stale frames
+  discarded on recovery. Counters reset when the bridge is rebuilt, including
+  after a route change.
+- A second underrun within ten seconds of rendered audio increases the target
+  by 256 source frames, up to 1,024 extra. Each ten stable seconds removes
+  one step. A full 512- or 1,024-frame block needs no extra lookahead frame.
+
+The bridge checks callback progress every two seconds. If a unit stays stuck
+for four seconds after the first unchanged check, the bridge tries to stop and
+start that unit. Retry delays grow from 8 to 60 seconds. Silence alone does
+not trigger recovery. The menu shows stalled units and restart attempts.
+The watchdog cannot recover a blocked CoreAudio call on the control thread.
+
+Inactive input or output directions no longer require a physical stream.
+Forwarding an external mic still requires an output. App taps stay connected
+across pauses, but only calculate peaks while a client requests levels and
+for the two-second grace period afterwards.
+
 ## Sampler pads
 
 In Utility settings, enable **Sample** for playback and **Sampler Capture**

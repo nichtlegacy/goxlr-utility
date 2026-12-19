@@ -1,5 +1,6 @@
 pub mod app_audio;
 mod audio_bridge;
+pub(crate) mod audio_health;
 mod core_audio;
 mod device;
 pub mod hotkeys;

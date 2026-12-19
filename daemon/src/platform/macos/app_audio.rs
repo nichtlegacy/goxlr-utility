@@ -210,6 +210,7 @@ impl LevelCache {
 
 #[derive(Clone, Default)]
 pub struct AppAudioHandle {
+    pub(crate) health: super::audio_health::Monitor,
     snapshot: Arc<Mutex<AppAudioSnapshot>>,
     bridge: Arc<Mutex<Option<Sender<BridgeSignal>>>>,
     // Wakes the primary worker to refresh the daemon status when the snapshot changes.

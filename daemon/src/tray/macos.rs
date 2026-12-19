@@ -18,7 +18,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSAutoreleasePool, NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationName,
-    NSPoint, NSRect, NSSize, NSString, NSTimeInterval,
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimeInterval, NSTimer,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -669,6 +669,7 @@ pub(crate) struct State {
     link: Arc<TrayLink>,
     // The bundle IDs of the apps in the open menu, indexed by the app items' tags.
     menu_apps: RefCell<Vec<String>>,
+    health_timer: RefCell<Option<Retained<NSTimer>>>,
     // The UIDs of the inputs in the open menu, indexed by the input items' tags minus one.
     menu_inputs: RefCell<Vec<String>>,
 }
@@ -683,15 +684,6 @@ define_class! {
     unsafe impl NSObjectProtocol for UtilityDelegate {}
 
     unsafe impl NSApplicationDelegate for UtilityDelegate {
-        //Showcase function for now
-        #[unsafe(method(menu_item:))]
-        unsafe fn menu_item(&self, item: &NSMenuItem) {
-            if let Some(option) = TrayOption::iter().nth(item.tag() as usize)
-                && self.ivars().sender.try_send(option).is_err() {
-                    warn!("Failed to send Tray Signal");
-                }
-        }
-
         // A Quit AppleEvent (Dock, Activity Monitor, a script, logging out) makes AppKit exit
         // the process from inside the run loop, so the daemon has to be stopped before agreeing.
         // Refusing instead would also cancel a logout.
@@ -706,11 +698,52 @@ define_class! {
     unsafe impl NSMenuDelegate for UtilityDelegate {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            self.rebuild_menu(menu);
+            if menu.title().to_string() == "Audio Health" {
+                self.update_health(menu);
+            } else {
+                self.rebuild_menu(menu);
+            }
+        }
+
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, menu: &NSMenu) {
+            if menu.title().to_string() != "Audio Health" { return; }
+            // Common modes include menu tracking. Stop polling as soon as the submenu closes.
+            unsafe {
+                let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                    1.0, self, sel!(refreshHealth:), Some(menu), true,
+                );
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                if let Some(old) = self.ivars().health_timer.replace(Some(timer)) {
+                    old.invalidate();
+                }
+            }
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            if let Some(timer) = self.ivars().health_timer.take() {
+                timer.invalidate();
+            }
         }
     }
 
     impl UtilityDelegate {
+        #[unsafe(method(menu_item:))]
+        unsafe fn menu_item(&self, item: &NSMenuItem) {
+            if let Some(option) = TrayOption::iter().nth(item.tag() as usize)
+                && self.ivars().sender.try_send(option).is_err() {
+                    warn!("Failed to send Tray Signal");
+                }
+        }
+
+        #[unsafe(method(refreshHealth:))]
+        fn refresh_health(&self, timer: &NSTimer) {
+            if let Some(menu) = timer.userInfo().and_then(|item| item.downcast::<NSMenu>().ok()) {
+                self.update_health(&menu);
+            }
+        }
+
         #[unsafe(method(channelVolume:))]
         fn channel_volume(&self, slider: &ScrollSlider) {
             let channel = ChannelName::from_usize(slider.tag() as usize);
@@ -855,6 +888,7 @@ impl UtilityDelegate {
             shutdown_signal,
             link,
             menu_apps: RefCell::default(),
+            health_timer: RefCell::default(),
             menu_inputs: RefCell::default(),
         });
 
@@ -994,8 +1028,31 @@ impl UtilityDelegate {
 
         menu.addItem(&App::get_separator(mtm));
         self.add_mic_items(menu);
+        let health = NSMenu::new(mtm);
+        health.setTitle(&NSString::from_str("Audio Health"));
+        health.setDelegate(Some(ProtocolObject::from_ref(self)));
+        self.update_health(&health);
+        let item = App::get_header(mtm, "Audio Health");
+        item.setSubmenu(Some(&health));
+        menu.addItem(&item);
         menu.addItem(&App::get_separator(mtm));
         App::add_static_items(mtm, menu);
+    }
+
+    fn update_health(&self, menu: &NSMenu) {
+        let lines = self.ivars().link.app_audio.health.lock().unwrap().lines();
+        if menu.numberOfItems() as usize != lines.len() {
+            menu.removeAllItems();
+            for line in lines {
+                menu.addItem(&App::get_header(self.mtm(), &line));
+            }
+        } else {
+            for (index, line) in lines.iter().enumerate() {
+                if let Some(item) = menu.itemAtIndex(index as isize) {
+                    item.setTitle(&NSString::from_str(line));
+                }
+            }
+        }
     }
 
     // A submenu to forward a microphone outside the GoXLR into one of its playback channels.
