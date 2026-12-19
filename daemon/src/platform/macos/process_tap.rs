@@ -22,13 +22,13 @@ unsafe extern "C" {
     fn goxlr_process_tap_destroy(tap: *mut c_void);
 }
 
-// Cover a transient omission across the bridge's two-second process scans.
+// Cover transient omissions and app attribution changes across the bridge's two-second process scans.
 const PROCESS_GRACE: Duration = Duration::from_secs(3);
 
 struct Tap {
     pointer: NonNull<c_void>,
     target: Target,
-    missing_since: Option<Instant>,
+    unconfirmed_since: Option<Instant>,
 }
 
 impl Tap {
@@ -87,7 +87,7 @@ impl Target {
         rule: Option<&MacosAppRule>,
         routes: u32,
         current: Option<(&str, &AudioProcess)>,
-        missing_since: &mut Option<Instant>,
+        unconfirmed_since: &mut Option<Instant>,
         now: Instant,
     ) -> Result<f32, &'static str> {
         let rule = rule.ok_or("rule removed")?;
@@ -97,16 +97,24 @@ impl Target {
         if !playback_route_enabled(routes, self.route) {
             return Err("target disabled");
         }
-        if let Some((owner, process)) = current {
-            if owner != self.bundle_id || process.object != self.object {
-                return Err("process replaced");
+        // The PID is the map key. A new CoreAudio object requires a new tap,
+        // but the same helper can briefly be attributed to another bundle.
+        let reason = match current {
+            Some((_, process)) if process.object != self.object => {
+                return Err("CoreAudio object replaced");
             }
-            if process.device_route == Some(self.route) {
+            Some((_, process)) if process.device_route == Some(self.route) => {
                 return Err("already on target");
             }
-            *missing_since = None;
-        } else if now.duration_since(*missing_since.get_or_insert(now)) >= PROCESS_GRACE {
-            return Err("process absent past grace period");
+            Some((owner, _)) if owner == self.bundle_id => {
+                *unconfirmed_since = None;
+                return Ok(tap_gain(rule));
+            }
+            Some(_) => "app attribution changed past grace period",
+            None => "process absent past grace period",
+        };
+        if now.duration_since(*unconfirmed_since.get_or_insert(now)) >= PROCESS_GRACE {
+            return Err(reason);
         }
         Ok(tap_gain(rule))
     }
@@ -171,18 +179,19 @@ impl TapManager {
             let current = processes
                 .get(pid)
                 .map(|(app, process)| (app.bundle_id.as_str(), *process));
-            let was_missing = tap.missing_since;
+            let observed = current.map(|(owner, process)| (owner, process.object));
+            let previous_since = tap.unconfirmed_since;
             let decision = tap
                 .target
-                .keep_tap(rule, routes, current, &mut tap.missing_since, now);
+                .keep_tap(rule, routes, current, &mut tap.unconfirmed_since, now);
             let reason = match decision {
                 Err(reason) => reason,
                 Ok(_) if !tap.alive() => "aggregate unavailable",
                 Ok(gain) => {
                     tap.set_gain(gain);
-                    match (was_missing, tap.missing_since) {
+                    match (previous_since, tap.unconfirmed_since) {
                         (None, Some(_)) => debug!(
-                            "App audio tap held for {} ({pid}), object {} missing",
+                            "App audio tap held for PID {pid}: expected bundle {} object {}, observed {observed:?}",
                             tap.target.bundle_id, tap.target.object
                         ),
                         (Some(since), None) => debug!(
@@ -197,7 +206,7 @@ impl TapManager {
                 }
             };
             debug!(
-                "App audio tap removed for {} ({pid}), object {} on {}: {reason}",
+                "App audio tap removed for PID {pid} on {2}: {reason}, expected bundle {0} object {1}, observed {observed:?}",
                 tap.target.bundle_id, tap.target.object, PLAYBACK_NAMES[tap.target.route]
             );
             false
@@ -254,7 +263,7 @@ impl TapManager {
                     Tap {
                         pointer,
                         target,
-                        missing_since: None,
+                        unconfirmed_since: None,
                     },
                 );
                 active.insert(pid);
@@ -327,6 +336,38 @@ mod tests {
     }
 
     #[test]
+    fn helper_attribution_can_flap_without_replacing_the_audio_process() {
+        let (target, mut rule) = chrome();
+        let process = AudioProcess {
+            object: target.object,
+            device_route: Some(2),
+        };
+        let helper = Some(("com.google.Chrome.helper", &process));
+        let start = Instant::now();
+        let mut since = None;
+        let mut check = |rule: &MacosAppRule, current, seconds| {
+            target.keep_tap(
+                Some(rule),
+                u32::MAX,
+                current,
+                &mut since,
+                start + Duration::from_secs(seconds),
+            )
+        };
+        assert_eq!(check(&rule, helper, 0), Ok(0.5));
+        rule.muted = true;
+        assert_eq!(check(&rule, helper, 1), Ok(0.0));
+        assert_eq!(
+            check(&rule, Some((&target.bundle_id, &process)), 2),
+            Ok(0.0)
+        );
+        // Alternating missing and misattributed scans must not extend the deadline.
+        assert_eq!(check(&rule, None, 4), Ok(0.0));
+        assert_eq!(check(&rule, helper, 6), Ok(0.0));
+        assert!(check(&rule, helper, 7).is_err());
+    }
+
+    #[test]
     fn grace_never_overrides_an_explicit_change_or_process_replacement() {
         let (target, rule) = chrome();
         let now = Instant::now();
@@ -345,6 +386,7 @@ mod tests {
         assert!(check(Some(&rule), 0, None).is_err());
         for process in [&replacement, &native] {
             assert!(check(Some(&rule), u32::MAX, Some((&target.bundle_id, process))).is_err());
+            assert!(check(Some(&rule), u32::MAX, Some(("other.app", process))).is_err());
         }
         let other = MacosAppRule {
             route: Some(2),

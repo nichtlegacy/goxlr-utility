@@ -156,13 +156,17 @@ macOS asks. Each helper process is routed independently. A process already on
 its selected GoXLR device uses the driver's volume rule without a tap. If tap
 creation fails, the process stays on its original output.
 
-When a process briefly disappears from CoreAudio's list, the bridge keeps a
-healthy tap until the first scan that still finds it missing after three seconds.
-Volume and mute changes still apply. A changed rule, disabled route, replaced
-process object or dead aggregate bypasses the grace period. In the daemon debug
-log, look for `App audio tap held`, `resumed` and `removed` to distinguish a
-temporary omission from a teardown. Compare the PID and CoreAudio object ID
-with the next activation for the same app.
+A missing process or a different bundle ID for the same PID and CoreAudio
+object starts a shared three-second grace period. The tap keeps the original
+app's route, including live volume and mute changes. A matching scan resets
+the timer. The first still-unconfirmed scan after the deadline releases the
+tap and applies the current app's rules. A new CoreAudio object, an output
+already on target, a removed or redirected rule, a disabled route or a dead
+aggregate bypasses the wait.
+
+Look for `App audio tap held`, `resumed` and `removed` in the daemon debug log.
+Hold and removal messages include the PID, expected bundle and object ID,
+and the observed pair or `None` if the process was missing.
 
 The existing release `.pkg` still lacks the HAL driver and nested helper app.
 Use this local build path until that installer is updated. Existing legacy
